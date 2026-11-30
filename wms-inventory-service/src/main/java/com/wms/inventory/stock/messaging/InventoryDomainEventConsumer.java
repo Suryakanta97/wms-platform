@@ -62,14 +62,14 @@ public class InventoryDomainEventConsumer {
             switch (eventType.toUpperCase()) {
                 case "RECEIPT_QC_REQUIRED" -> handleInboundLine(payload, "QC_HOLD");
                 case "PUTAWAY_ELIGIBLE" -> {
-                    // Only book receipt if this did NOT come from a QC release (which already booked stock on receipt)
                     if (!payload.containsKey("inspectionNumber")) {
                         handleInboundLine(payload, String.valueOf(payload.getOrDefault("dispositionStatus", "READY_FOR_PUTAWAY")));
                     }
                 }
                 case "QC_COMPLETED" -> handleQcCompleted(payload);
                 case "YARN_ISSUED" -> handleYarnIssued(payload);
-                case "PUTAWAY_COMPLETED" -> handlePutawayCompleted(payload);
+                case "PUTAWAY_COMPLETED" -> handleStockMovement(payload, "PUTAWAY");
+                case "REPLENISHMENT_COMPLETED" -> handleStockMovement(payload, "REPLENISHMENT");
                 default -> { }
             }
 
@@ -83,7 +83,8 @@ public class InventoryDomainEventConsumer {
 
     private boolean isHandledEvent(String eventType) {
         return switch (eventType.toUpperCase()) {
-            case "RECEIPT_QC_REQUIRED", "PUTAWAY_ELIGIBLE", "QC_COMPLETED", "YARN_ISSUED", "PUTAWAY_COMPLETED" -> true;
+            case "RECEIPT_QC_REQUIRED", "PUTAWAY_ELIGIBLE", "QC_COMPLETED",
+                 "YARN_ISSUED", "PUTAWAY_COMPLETED", "REPLENISHMENT_COMPLETED" -> true;
             default -> false;
         };
     }
@@ -134,19 +135,24 @@ public class InventoryDomainEventConsumer {
         );
     }
 
-    private void handlePutawayCompleted(Map<String, Object> payload) {
+    private void handleStockMovement(Map<String, Object> payload, String movementType) {
+        String targetLpn = payload.get("targetLpn") != null && !"null".equals(String.valueOf(payload.get("targetLpn")))
+                ? String.valueOf(payload.get("targetLpn"))
+                : null;
+
         StockMovementRequest moveReq = StockMovementRequest.builder()
-                .movementType("PUTAWAY")
-                .referenceDocumentType("PUTAWAY_TASK")
+                .movementType(movementType)
+                .referenceDocumentType("PUTAWAY".equals(movementType) ? "PUTAWAY_TASK" : "REPLENISHMENT_TASK")
                 .referenceDocumentNumber(String.valueOf(payload.get("taskNumber")))
                 .skuCode(String.valueOf(payload.get("skuCode")))
                 .uom(String.valueOf(payload.getOrDefault("uom", "EACH")))
                 .lpn(String.valueOf(payload.get("lpn")))
+                .targetLpn(targetLpn)
                 .lotNumber(String.valueOf(payload.getOrDefault("lotNumber", "NONE")))
                 .fromLocationCode(String.valueOf(payload.get("fromLocationCode")))
                 .toLocationCode(String.valueOf(payload.get("toLocationCode")))
                 .quantity(Double.parseDouble(String.valueOf(payload.getOrDefault("quantity", "0.0"))))
-                .operatorId(String.valueOf(payload.getOrDefault("completedBy", "KAFKA_PUTAWAY_CONSUMER")))
+                .operatorId(String.valueOf(payload.getOrDefault("completedBy", "KAFKA_MOVEMENT_CONSUMER")))
                 .build();
 
         inventoryService.moveStock(moveReq);

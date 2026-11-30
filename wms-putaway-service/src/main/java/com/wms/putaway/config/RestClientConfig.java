@@ -10,8 +10,16 @@ public class RestClientConfig {
 
     @Bean("rulesRestClient")
     public RestClient rulesRestClient(@Value("${wms.services.rules-url}") String rulesBaseUrl) {
-        return RestClient.builder()
-                .baseUrl(rulesBaseUrl)
-                .build();
+        return RestClient.builder().baseUrl(rulesBaseUrl).build();
+    }
+
+    @Bean("catalogRestClient")
+    public RestClient catalogRestClient(@Value("${wms.services.catalog-url}") String catalogBaseUrl) {
+        return RestClient.builder().baseUrl(catalogBaseUrl).build();
+    }
+
+    @Bean("inventoryRestClient")
+    public RestClient inventoryRestClient(@Value("${wms.services.inventory-url}") String inventoryBaseUrl) {
+        return RestClient.builder().baseUrl(inventoryBaseUrl).build();
     }
 }
