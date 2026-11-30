@@ -1,0 +1,660 @@
+package com.wms.inventory.stock.service;
+
+import com.wms.common.idempotency.IdempotencyService;
+import com.wms.common.outbox.OutboxPublisher;
+import com.wms.common.tenant.TenantContext;
+import com.wms.inventory.stock.dto.SkuAvailabilitySummary;
+import com.wms.inventory.stock.dto.StockBlockRequest;
+import com.wms.inventory.stock.dto.StockMovementRequest;
+import com.wms.inventory.stock.dto.StockReservationRequest;
+import com.wms.inventory.stock.model.InventoryBalance;
+import com.wms.inventory.stock.model.InventoryTransaction;
+import com.wms.inventory.stock.repository.InventoryBalanceRepository;
+import com.wms.inventory.stock.repository.InventoryTransactionRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+@Service
+@RequiredArgsConstructor
+public class InventoryManagementService {
+
+    private static final String INVENTORY_MOVEMENTS_TOPIC = "wms.inventory.movements";
+    private static final Duration LOCK_TTL = Duration.ofSeconds(10);
+
+    private final InventoryBalanceRepository balanceRepository;
+    private final InventoryTransactionRepository transactionRepository;
+    private final IdempotencyService idempotencyService;
+    private final OutboxPublisher outboxPublisher;
+
+    /**
+     * Books newly received goods or knitted fabric rolls into staging inventory.
+     * Routes QC_HOLD / DAMAGED_HOLD stock into blockedQty and READY_FOR_PUTAWAY stock into availableQty.
+     */
+    @Transactional
+    public InventoryBalance bookInboundReceipt(
+            String sourceDocType,
+            String sourceDocNumber,
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String uom,
+            String lotNumber,
+            LocalDate expiryDate,
+            double goodQty,
+            double damagedQty,
+            String dispositionStatus,
+            String performedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = getOrCreateBalance(
+                    tenantId, warehouseId, locationCode, lpn, skuCode, uom, normalizedLot, expiryDate);
+
+            if (goodQty > 0.0) {
+                if ("QC_HOLD".equalsIgnoreCase(dispositionStatus)) {
+                    balance.setBlockedQty(balance.getBlockedQty() + goodQty);
+                    balance.setStockStatus("QC_HOLD");
+                    balance.setHoldReason("Pending inbound quality inspection");
+                } else {
+                    balance.setAvailableQty(balance.getAvailableQty() + goodQty);
+                    balance.setStockStatus("AVAILABLE");
+                }
+
+                recordLedger(
+                        tenantId, warehouseId, "RECEIPT", sourceDocType, sourceDocNumber,
+                        skuCode, uom, lpn, normalizedLot, null, locationCode, goodQty,
+                        "QC_HOLD".equalsIgnoreCase(dispositionStatus) ? "BLOCKED" : "AVAILABLE",
+                        dispositionStatus, performedBy
+                );
+            }
+
+            if (damagedQty > 0.0) {
+                balance.setBlockedQty(balance.getBlockedQty() + damagedQty);
+                if (goodQty <= 0.0) {
+                    balance.setStockStatus("DAMAGED_HOLD");
+                    balance.setHoldReason("Damaged on receipt");
+                }
+
+                recordLedger(
+                        tenantId, warehouseId, "RECEIPT_DAMAGED", sourceDocType, sourceDocNumber,
+                        skuCode, uom, lpn, normalizedLot, null, locationCode, damagedQty,
+                        "BLOCKED", "DAMAGED_ON_RECEIPT", performedBy
+                );
+            }
+
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            emitInventoryEvent(tenantId, warehouseId, "INVENTORY_RECEIVED", saved, null, locationCode, goodQty + damagedQty);
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Applies Module 07 Quality Control decision:
+     * Moves acceptedQty from blockedQty -> availableQty, and shifts rejectedQty to quarantineLocationCode.
+     */
+    @Transactional
+    public InventoryBalance applyQcOutcome(
+            String inspectionNumber,
+            String lpn,
+            String skuCode,
+            String lotNumber,
+            double acceptedQty,
+            double rejectedQty,
+            String quarantineLocationCode,
+            String performedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance source = balanceRepository.findByTenantIdAndWarehouseIdAndLpn(tenantId, warehouseId, lpn)
+                    .stream()
+                    .filter(b -> skuCode.equalsIgnoreCase(b.getSkuCode()) && b.getBlockedQty() > 0.0)
+                    .findFirst()
+                    .orElseThrow(() -> new IllegalStateException(
+                            "No QC-blocked inventory found for LPN " + lpn + " and SKU " + skuCode));
+
+            double totalInspected = acceptedQty + rejectedQty;
+            if (source.getBlockedQty() + 0.001 < totalInspected) {
+                throw new IllegalStateException(String.format(
+                        "Insufficient blockedQty (%.2f) on LPN %s to apply QC outcome (%.2f)",
+                        source.getBlockedQty(), lpn, totalInspected
+                ));
+            }
+
+            // Deduct inspected total from blockedQty
+            source.setBlockedQty(Math.max(0.0, source.getBlockedQty() - totalInspected));
+
+            if (acceptedQty > 0.0) {
+                source.setAvailableQty(source.getAvailableQty() + acceptedQty);
+                recordLedger(
+                        tenantId, warehouseId, "QC_RELEASE", "QC_INSPECTION", inspectionNumber,
+                        skuCode, source.getUom(), lpn, normalizedLot,
+                        source.getLocationCode(), source.getLocationCode(), acceptedQty,
+                        "AVAILABLE", "QC_PASSED", performedBy
+                );
+            }
+
+            source.setLastMovementAt(Instant.now());
+            source.recalculateOnHand();
+            InventoryBalance savedSource = balanceRepository.save(source);
+
+            if (rejectedQty > 0.0) {
+                String quarantineLoc = (quarantineLocationCode != null && !quarantineLocationCode.isBlank())
+                        ? quarantineLocationCode
+                        : "ZONE-QUARANTINE-01";
+                InventoryBalance quarantineBal = getOrCreateBalance(
+                        tenantId, warehouseId, quarantineLoc, lpn, skuCode,
+                        source.getUom(), normalizedLot, source.getExpiryDate());
+                quarantineBal.setBlockedQty(quarantineBal.getBlockedQty() + rejectedQty);
+                quarantineBal.setStockStatus("BLOCKED");
+                quarantineBal.setHoldReason("Rejected by QC Inspection " + inspectionNumber);
+                quarantineBal.setLastMovementAt(Instant.now());
+                quarantineBal.recalculateOnHand();
+                balanceRepository.save(quarantineBal);
+
+                recordLedger(
+                        tenantId, warehouseId, "QC_REJECT", "QC_INSPECTION", inspectionNumber,
+                        skuCode, source.getUom(), lpn, normalizedLot,
+                        source.getLocationCode(), quarantineLoc, rejectedQty,
+                        "BLOCKED", "QC_REJECTED", performedBy
+                );
+            }
+
+            emitInventoryEvent(tenantId, warehouseId, "INVENTORY_QC_UPDATED", savedSource,
+                    source.getLocationCode(), savedSource.getLocationCode(), totalInspected);
+            return savedSource;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Moves stock between bins/LPNs (used by Module 09 Putaway, Module 11 Replenishment, and Module 27 Transfers).
+     */
+    @Transactional
+    public InventoryBalance moveStock(StockMovementRequest req) {
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(req.getLotNumber());
+        String lockKey = "sku:" + req.getSkuCode();
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance source = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, warehouseId, req.getFromLocationCode(), req.getLpn(), req.getSkuCode(), normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException(String.format(
+                            "Source inventory not found at bin=%s lpn=%s sku=%s lot=%s",
+                            req.getFromLocationCode(), req.getLpn(), req.getSkuCode(), normalizedLot
+                    )));
+
+            if (source.getAvailableQty() + 0.001 < req.getQuantity()) {
+                throw new IllegalStateException(String.format(
+                        "Insufficient availableQty (%.2f) at %s for move of %.2f",
+                        source.getAvailableQty(), req.getFromLocationCode(), req.getQuantity()
+                ));
+            }
+
+            source.setAvailableQty(Math.max(0.0, source.getAvailableQty() - req.getQuantity()));
+            source.setLastMovementAt(Instant.now());
+            source.recalculateOnHand();
+            balanceRepository.save(source);
+
+            String destLpn = (req.getTargetLpn() != null && !req.getTargetLpn().isBlank())
+                    ? req.getTargetLpn()
+                    : req.getLpn();
+
+            InventoryBalance dest = getOrCreateBalance(
+                    tenantId, warehouseId, req.getToLocationCode(), destLpn,
+                    req.getSkuCode(), req.getUom(), normalizedLot,
+                    req.getExpiryDate() != null ? req.getExpiryDate() : source.getExpiryDate());
+
+            dest.setAvailableQty(dest.getAvailableQty() + req.getQuantity());
+            dest.setStockStatus("AVAILABLE");
+            dest.setLastMovementAt(Instant.now());
+            dest.recalculateOnHand();
+            InventoryBalance savedDest = balanceRepository.save(dest);
+
+            String txnType = req.getMovementType() != null ? req.getMovementType().toUpperCase() : "TRANSFER";
+            recordLedger(
+                    tenantId, warehouseId, txnType,
+                    req.getReferenceDocumentType(), req.getReferenceDocumentNumber(),
+                    req.getSkuCode(), req.getUom(), destLpn, normalizedLot,
+                    req.getFromLocationCode(), req.getToLocationCode(), req.getQuantity(),
+                    "AVAILABLE", txnType, req.getOperatorId()
+            );
+
+            emitInventoryEvent(tenantId, warehouseId, "INVENTORY_MOVED", savedDest,
+                    req.getFromLocationCode(), req.getToLocationCode(), req.getQuantity());
+            return savedDest;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Reserves available stock against a Sales Order, Wave, or Knitting Order (Module 13 Allocation).
+     * Shifts quantity from availableQty -> reservedQty.
+     */
+    @Transactional
+    public InventoryBalance reserveStock(StockReservationRequest req) {
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(req.getLotNumber());
+        String lockKey = "sku:" + req.getSkuCode();
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, warehouseId, req.getLocationCode(), req.getLpn(), req.getSkuCode(), normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException("Inventory record not found for reservation"));
+
+            if (balance.getAvailableQty() + 0.001 < req.getQuantity()) {
+                throw new IllegalStateException(String.format(
+                        "Cannot reserve %.2f of SKU %s at %s; only %.2f available",
+                        req.getQuantity(), req.getSkuCode(), req.getLocationCode(), balance.getAvailableQty()
+                ));
+            }
+
+            balance.setAvailableQty(Math.max(0.0, balance.getAvailableQty() - req.getQuantity()));
+            balance.setReservedQty(balance.getReservedQty() + req.getQuantity());
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            recordLedger(
+                    tenantId, warehouseId, "RESERVE",
+                    req.getReferenceDocumentType(), req.getReferenceDocumentNumber(),
+                    req.getSkuCode(), saved.getUom(), req.getLpn(), normalizedLot,
+                    req.getLocationCode(), req.getLocationCode(), req.getQuantity(),
+                    "RESERVED", "ALLOCATED", req.getOperatorId()
+            );
+
+            emitInventoryEvent(tenantId, warehouseId, "INVENTORY_RESERVED", saved,
+                    req.getLocationCode(), req.getLocationCode(), req.getQuantity());
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Releases previously reserved stock back to availableQty (e.g., on order cancellation or short-pick).
+     */
+    @Transactional
+    public InventoryBalance releaseReservation(StockReservationRequest req) {
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(req.getLotNumber());
+        String lockKey = "sku:" + req.getSkuCode();
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, warehouseId, req.getLocationCode(), req.getLpn(), req.getSkuCode(), normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException("Inventory record not found for reservation release"));
+
+            if (balance.getReservedQty() + 0.001 < req.getQuantity()) {
+                throw new IllegalStateException(String.format(
+                        "Cannot release %.2f reserved of SKU %s; only %.2f reserved",
+                        req.getQuantity(), req.getSkuCode(), balance.getReservedQty()
+                ));
+            }
+
+            balance.setReservedQty(Math.max(0.0, balance.getReservedQty() - req.getQuantity()));
+            balance.setAvailableQty(balance.getAvailableQty() + req.getQuantity());
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            recordLedger(
+                    tenantId, warehouseId, "RELEASE_RESERVATION",
+                    req.getReferenceDocumentType(), req.getReferenceDocumentNumber(),
+                    req.getSkuCode(), saved.getUom(), req.getLpn(), normalizedLot,
+                    req.getLocationCode(), req.getLocationCode(), req.getQuantity(),
+                    "AVAILABLE", "RESERVATION_RELEASED", req.getOperatorId()
+            );
+
+            emitInventoryEvent(tenantId, warehouseId, "INVENTORY_UNRESERVED", saved,
+                    req.getLocationCode(), req.getLocationCode(), req.getQuantity());
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Places available stock on administrative, quality, or cycle-count hold (availableQty -> blockedQty).
+     */
+    @Transactional
+    public InventoryBalance blockStock(StockBlockRequest req) {
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(req.getLotNumber());
+        String lockKey = "sku:" + req.getSkuCode();
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, warehouseId, req.getLocationCode(), req.getLpn(), req.getSkuCode(), normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException("Inventory record not found to block"));
+
+            if (balance.getAvailableQty() + 0.001 < req.getQuantity()) {
+                throw new IllegalStateException("Insufficient availableQty to block");
+            }
+
+            balance.setAvailableQty(Math.max(0.0, balance.getAvailableQty() - req.getQuantity()));
+            balance.setBlockedQty(balance.getBlockedQty() + req.getQuantity());
+            balance.setStockStatus(req.getHoldStatus() != null ? req.getHoldStatus().toUpperCase() : "BLOCKED");
+            balance.setHoldReason(req.getReasonCode());
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            recordLedger(
+                    tenantId, warehouseId, "BLOCK", "HOLD_ACTION", req.getReasonCode(),
+                    req.getSkuCode(), saved.getUom(), req.getLpn(), normalizedLot,
+                    req.getLocationCode(), req.getLocationCode(), req.getQuantity(),
+                    "BLOCKED", req.getReasonCode(), req.getOperatorId()
+            );
+
+            emitInventoryEvent(tenantId, warehouseId, "INVENTORY_BLOCKED", saved,
+                    req.getLocationCode(), req.getLocationCode(), req.getQuantity());
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Releases blocked stock back to availableQty (blockedQty -> availableQty).
+     */
+    @Transactional
+    public InventoryBalance unblockStock(StockBlockRequest req) {
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(req.getLotNumber());
+        String lockKey = "sku:" + req.getSkuCode();
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, warehouseId, req.getLocationCode(), req.getLpn(), req.getSkuCode(), normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException("Inventory record not found to unblock"));
+
+            if (balance.getBlockedQty() + 0.001 < req.getQuantity()) {
+                throw new IllegalStateException("Insufficient blockedQty to unblock");
+            }
+
+            balance.setBlockedQty(Math.max(0.0, balance.getBlockedQty() - req.getQuantity()));
+            balance.setAvailableQty(balance.getAvailableQty() + req.getQuantity());
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            recordLedger(
+                    tenantId, warehouseId, "UNBLOCK", "HOLD_RELEASE", req.getReasonCode(),
+                    req.getSkuCode(), saved.getUom(), req.getLpn(), normalizedLot,
+                    req.getLocationCode(), req.getLocationCode(), req.getQuantity(),
+                    "AVAILABLE", req.getReasonCode(), req.getOperatorId()
+            );
+
+            emitInventoryEvent(tenantId, warehouseId, "INVENTORY_UNBLOCKED", saved,
+                    req.getLocationCode(), req.getLocationCode(), req.getQuantity());
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Consumes stock from a bin/LPN (used by Module 08 Yarn Issue to Knitting Floor or Module 23 Shipment Dispatch).
+     */
+    @Transactional
+    public InventoryBalance consumeStock(
+            String refDocType,
+            String refDocNumber,
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String lotNumber,
+            double quantity,
+            boolean fromReservedBucket,
+            String performedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, warehouseId, locationCode, lpn, skuCode, normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException(
+                            "Inventory not found at " + locationCode + " for LPN " + lpn));
+
+            if (fromReservedBucket) {
+                if (balance.getReservedQty() + 0.001 < quantity) {
+                    throw new IllegalStateException("Insufficient reservedQty to ship/consume");
+                }
+                balance.setReservedQty(Math.max(0.0, balance.getReservedQty() - quantity));
+            } else {
+                if (balance.getAvailableQty() + 0.001 < quantity) {
+                    throw new IllegalStateException("Insufficient availableQty to issue/consume");
+                }
+                balance.setAvailableQty(Math.max(0.0, balance.getAvailableQty() - quantity));
+            }
+
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            recordLedger(
+                    tenantId, warehouseId, refDocType, refDocType, refDocNumber,
+                    skuCode, saved.getUom(), lpn, normalizedLot,
+                    locationCode, "CONSUMED", quantity,
+                    fromReservedBucket ? "RESERVED" : "AVAILABLE", refDocType, performedBy
+            );
+
+            emitInventoryEvent(tenantId, warehouseId, "INVENTORY_CONSUMED", saved,
+                    locationCode, "CONSUMED", quantity);
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    public SkuAvailabilitySummary getSkuSummary(String skuCode) {
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        List<InventoryBalance> rows = balanceRepository.findByTenantIdAndWarehouseIdAndSkuCode(tenantId, warehouseId, skuCode);
+
+        double onHand = rows.stream().mapToDouble(b -> b.getOnHandQty() != null ? b.getOnHandQty() : 0.0).sum();
+        double avail = rows.stream().mapToDouble(b -> b.getAvailableQty() != null ? b.getAvailableQty() : 0.0).sum();
+        double res = rows.stream().mapToDouble(b -> b.getReservedQty() != null ? b.getReservedQty() : 0.0).sum();
+        double blk = rows.stream().mapToDouble(b -> b.getBlockedQty() != null ? b.getBlockedQty() : 0.0).sum();
+        double transit = rows.stream().mapToDouble(b -> b.getInTransitQty() != null ? b.getInTransitQty() : 0.0).sum();
+        int locations = (int) rows.stream().filter(b -> b.getOnHandQty() > 0).map(InventoryBalance::getLocationCode).distinct().count();
+        int lpns = (int) rows.stream().filter(b -> b.getOnHandQty() > 0).map(InventoryBalance::getLpn).distinct().count();
+
+        return SkuAvailabilitySummary.builder()
+                .tenantId(tenantId)
+                .warehouseId(warehouseId)
+                .skuCode(skuCode)
+                .totalOnHandQty(onHand)
+                .totalAvailableQty(avail)
+                .totalReservedQty(res)
+                .totalBlockedQty(blk)
+                .totalInTransitQty(transit)
+                .activeLocationCount(locations)
+                .activeLpnCount(lpns)
+                .build();
+    }
+
+    public List<InventoryBalance> queryBalances(String skuCode, String locationCode, String lpn) {
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        if (skuCode != null && !skuCode.isBlank()) {
+            return balanceRepository.findByTenantIdAndWarehouseIdAndSkuCode(tenantId, warehouseId, skuCode);
+        }
+        if (locationCode != null && !locationCode.isBlank()) {
+            return balanceRepository.findByTenantIdAndWarehouseIdAndLocationCode(tenantId, warehouseId, locationCode);
+        }
+        if (lpn != null && !lpn.isBlank()) {
+            return balanceRepository.findByTenantIdAndWarehouseIdAndLpn(tenantId, warehouseId, lpn);
+        }
+        return balanceRepository.findByTenantIdAndWarehouseId(tenantId, warehouseId);
+    }
+
+    public List<InventoryBalance> findAllocationCandidates(String skuCode, String strategy) {
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        if ("FEFO".equalsIgnoreCase(strategy)) {
+            return balanceRepository
+                    .findByTenantIdAndWarehouseIdAndSkuCodeAndAvailableQtyGreaterThanOrderByExpiryDateAscCreatedAtAsc(
+                            tenantId, warehouseId, skuCode, 0.0);
+        }
+        return balanceRepository
+                .findByTenantIdAndWarehouseIdAndSkuCodeAndAvailableQtyGreaterThanOrderByCreatedAtAsc(
+                        tenantId, warehouseId, skuCode, 0.0);
+    }
+
+    public List<InventoryTransaction> queryLedger(String skuCode, String lpn) {
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        if (skuCode != null && !skuCode.isBlank()) {
+            return transactionRepository.findByTenantIdAndWarehouseIdAndSkuCodeOrderByOccurredAtDesc(
+                    tenantId, warehouseId, skuCode);
+        }
+        if (lpn != null && !lpn.isBlank()) {
+            return transactionRepository.findByTenantIdAndWarehouseIdAndLpnOrderByOccurredAtDesc(
+                    tenantId, warehouseId, lpn);
+        }
+        return transactionRepository.findByTenantIdAndWarehouseIdOrderByOccurredAtDesc(tenantId, warehouseId);
+    }
+
+    private InventoryBalance getOrCreateBalance(
+            String tenantId, String warehouseId, String locationCode, String lpn,
+            String skuCode, String uom, String lotNumber, LocalDate expiryDate) {
+
+        return balanceRepository
+                .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                        tenantId, warehouseId, locationCode, lpn, skuCode, lotNumber)
+                .orElseGet(() -> {
+                    InventoryBalance b = new InventoryBalance();
+                    b.setTenantId(tenantId);
+                    b.setWarehouseId(warehouseId);
+                    b.setLocationCode(locationCode);
+                    b.setLpn(lpn);
+                    b.setSkuCode(skuCode);
+                    b.setUom(uom != null ? uom : "EACH");
+                    b.setLotNumber(lotNumber);
+                    b.setExpiryDate(expiryDate);
+                    b.setOnHandQty(0.0);
+                    b.setAvailableQty(0.0);
+                    b.setReservedQty(0.0);
+                    b.setBlockedQty(0.0);
+                    b.setInTransitQty(0.0);
+                    return b;
+                });
+    }
+
+    private void recordLedger(
+            String tenantId, String warehouseId, String txnType, String refDocType, String refDocNumber,
+            String skuCode, String uom, String lpn, String lotNumber,
+            String fromLoc, String toLoc, double qty, String bucket, String reason, String performedBy) {
+
+        InventoryTransaction txn = new InventoryTransaction();
+        txn.setTenantId(tenantId);
+        txn.setWarehouseId(warehouseId);
+        txn.setTransactionNumber("TXN-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase());
+        txn.setTransactionType(txnType);
+        txn.setReferenceDocumentType(refDocType);
+        txn.setReferenceDocumentNumber(refDocNumber);
+        txn.setSkuCode(skuCode);
+        txn.setUom(uom);
+        txn.setLpn(lpn);
+        txn.setLotNumber(lotNumber);
+        txn.setFromLocationCode(fromLoc);
+        txn.setToLocationCode(toLoc);
+        txn.setQuantity(qty);
+        txn.setBucketAffected(bucket);
+        txn.setReasonCode(reason);
+        txn.setPerformedBy(performedBy != null ? performedBy : "SYSTEM");
+        txn.setOccurredAt(Instant.now());
+        transactionRepository.save(txn);
+    }
+
+    private void emitInventoryEvent(
+            String tenantId, String warehouseId, String eventType, InventoryBalance bal,
+            String fromLoc, String toLoc, double qty) {
+
+        outboxPublisher.recordEvent(
+                tenantId,
+                "InventoryBalance",
+                bal.getId(),
+                eventType,
+                INVENTORY_MOVEMENTS_TOPIC,
+                Map.ofEntries(
+                        Map.entry("tenantId", tenantId),
+                        Map.entry("warehouseId", warehouseId),
+                        Map.entry("skuCode", bal.getSkuCode()),
+                        Map.entry("lpn", bal.getLpn()),
+                        Map.entry("lotNumber", bal.getLotNumber()),
+                        Map.entry("fromLocationCode", String.valueOf(fromLoc)),
+                        Map.entry("toLocationCode", String.valueOf(toLoc)),
+                        Map.entry("quantity", qty),
+                        Map.entry("onHandQty", bal.getOnHandQty()),
+                        Map.entry("availableQty", bal.getAvailableQty()),
+                        Map.entry("reservedQty", bal.getReservedQty()),
+                        Map.entry("blockedQty", bal.getBlockedQty())
+                )
+        );
+    }
+
+    private void acquireSkuLock(String tenantId, String lockKey) {
+        if (!idempotencyService.acquireLock(tenantId, lockKey, LOCK_TTL)) {
+            throw new IllegalStateException("Concurrent inventory update in progress for " + lockKey + "; retry shortly");
+        }
+    }
+
+    private String normalizeLot(String lot) {
+        return (lot == null || lot.isBlank() || "null".equalsIgnoreCase(lot)) ? "NONE" : lot.trim();
+    }
+
+    private String requireWarehouseId() {
+        String wh = TenantContext.getWarehouseId();
+        if (wh == null || wh.isBlank()) {
+            throw new IllegalArgumentException("X-Warehouse-Id header is required");
+        }
+        return wh;
+    }
+}
