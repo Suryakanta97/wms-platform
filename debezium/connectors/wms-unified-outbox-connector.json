@@ -1,0 +1,28 @@
+{
+  "name": "wms-unified-outbox-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.mongodb.MongoDbConnector",
+    "tasks.max": "1",
+    "mongodb.connection.string": "mongodb://mongodb:27017/?replicaSet=rs0",
+    "topic.prefix": "wms-unified-cdc",
+    "database.include.list": "wms_inbound_db,wms_order_db,wms_inventory_db,wms_rules_db,wms_shipping_db",
+    "collection.include.list": "wms_inbound_db.outbox_events,wms_order_db.outbox_events,wms_inventory_db.outbox_events,wms_rules_db.outbox_events,wms_shipping_db.outbox_events",
+    "capture.mode": "change_streams_update_full",
+    "tombstones.on.delete": "false",
+    "skipped.operations": "u,d,t",
+    "transforms": "outbox",
+    "transforms.outbox.type": "io.debezium.connector.mongodb.transforms.outbox.MongoEventRouter",
+    "transforms.outbox.collection.field.event.id": "eventId",
+    "transforms.outbox.collection.field.event.key": "aggregateId",
+    "transforms.outbox.collection.field.event.payload": "payload",
+    "transforms.outbox.collection.field.event.type": "eventType",
+    "transforms.outbox.route.by.field": "topic",
+    "transforms.outbox.route.topic.replacement": "${routedByValue}",
+    "transforms.outbox.collection.fields.additional.placement": "eventId:header:eventId,tenantId:header:tenantId,eventType:header:eventType,aggregateType:header:aggregateType",
+    "transforms.outbox.collection.expand.json.payload": "true",
+    "errors.tolerance": "all",
+    "errors.deadletterqueue.topic.name": "wms.dlq.errors",
+    "errors.deadletterqueue.topic.replication.factor": "1",
+    "errors.deadletterqueue.context.headers.enable": "true"
+  }
+}

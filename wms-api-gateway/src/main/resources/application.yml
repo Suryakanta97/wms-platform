@@ -1,0 +1,79 @@
+server:
+  port: 8080
+
+wms:
+  gateway:
+    security:
+      # Set to true in staging/prod with a real OIDC IdP (Keycloak / Okta / Auth0)
+      enabled: ${WMS_SECURITY_ENABLED:false}
+
+spring:
+  application:
+    name: wms-api-gateway
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${OIDC_ISSUER_URI:http://localhost:8180/realms/wms-platform}
+  cloud:
+    gateway:
+      server:
+        webflux:
+          default-filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 100
+                redis-rate-limiter.burstCapacity: 250
+                redis-rate-limiter.requestedTokens: 1
+                key-resolver: "#{@tenantKeyResolver}"
+          routes:
+            - id: wms-tenant-service
+              uri: ${TENANT_SERVICE_URI:http://localhost:8081}
+              predicates:
+                - Path=/api/v1/tenants/**
+            - id: wms-rules-service
+              uri: ${RULES_SERVICE_URI:http://localhost:8082}
+              predicates:
+                - Path=/api/v1/rules/**
+            - id: wms-catalog-service
+              uri: ${CATALOG_SERVICE_URI:http://localhost:8083}
+              predicates:
+                - Path=/api/v1/catalog/**
+            - id: wms-inbound-service
+              uri: ${INBOUND_SERVICE_URI:http://localhost:8084}
+              predicates:
+                - Path=/api/v1/inbound/**
+            - id: wms-inventory-service
+              uri: ${INVENTORY_SERVICE_URI:http://localhost:8085}
+              predicates:
+                - Path=/api/v1/inventory/**
+            - id: wms-putaway-service
+              uri: ${PUTAWAY_SERVICE_URI:http://localhost:8086}
+              predicates:
+                - Path=/api/v1/putaway/**
+            - id: wms-order-service
+              uri: ${ORDER_SERVICE_URI:http://localhost:8087}
+              predicates:
+                - Path=/api/v1/orders/**
+            - id: wms-picking-service
+              uri: ${PICKING_SERVICE_URI:http://localhost:8088}
+              predicates:
+                - Path=/api/v1/picking/**
+            - id: wms-shipping-service
+              uri: ${SHIPPING_SERVICE_URI:http://localhost:8089}
+              predicates:
+                - Path=/api/v1/shipments/**
+            - id: wms-analytics-service
+              uri: ${ANALYTICS_SERVICE_URI:http://localhost:8090}
+              predicates:
+                - Path=/api/v1/analytics/**
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus,gateway
