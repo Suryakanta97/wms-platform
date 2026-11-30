@@ -72,7 +72,8 @@ public class InventoryAndCatalogClient {
                 Double maxQty = data.get("maxPickFaceQty") != null
                         ? Double.parseDouble(String.valueOf(data.get("maxPickFaceQty")))
                         : null;
-                boolean expiryTracked = Boolean.parseBoolean(String.valueOf(data.getOrDefault("expiryTracked", "false")));
+                boolean expiryTracked = data.get("expiryTracked") != null
+                        && Boolean.parseBoolean(String.valueOf(data.get("expiryTracked")));
 
                 return SkuReplenishmentConfig.builder()
                         .skuCode(skuCode)
