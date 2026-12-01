@@ -13,6 +13,7 @@ import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
 import java.util.Map;
 
 @Slf4j
@@ -25,7 +26,7 @@ public class InventoryDomainEventConsumer {
     private final ObjectMapper objectMapper;
 
     @KafkaListener(
-            topics = {"wms.inbound.events", "wms.inventory.movements"},
+            topics = {"wms.inbound.events", "wms.inventory.movements", "wms.outbound.shipping"},
             groupId = "wms-inventory-service-group"
     )
     public void onDomainEvent(
@@ -70,6 +71,7 @@ public class InventoryDomainEventConsumer {
                 case "YARN_ISSUED" -> handleYarnIssued(payload);
                 case "PUTAWAY_COMPLETED" -> handleStockMovement(payload, "PUTAWAY");
                 case "REPLENISHMENT_COMPLETED" -> handleStockMovement(payload, "REPLENISHMENT");
+                case "SHIPMENT_DISPATCHED" -> handleShipmentDispatched(payload);
                 default -> { }
             }
 
@@ -84,7 +86,8 @@ public class InventoryDomainEventConsumer {
     private boolean isHandledEvent(String eventType) {
         return switch (eventType.toUpperCase()) {
             case "RECEIPT_QC_REQUIRED", "PUTAWAY_ELIGIBLE", "QC_COMPLETED",
-                 "YARN_ISSUED", "PUTAWAY_COMPLETED", "REPLENISHMENT_COMPLETED" -> true;
+                 "YARN_ISSUED", "PUTAWAY_COMPLETED", "REPLENISHMENT_COMPLETED",
+                 "SHIPMENT_DISPATCHED" -> true;
             default -> false;
         };
     }
@@ -156,5 +159,21 @@ public class InventoryDomainEventConsumer {
                 .build();
 
         inventoryService.moveStock(moveReq);
+    }
+
+    private void handleShipmentDispatched(Map<String, Object> payload) {
+        String shipmentNumber = String.valueOf(payload.get("shipmentNumber"));
+        if (payload.get("dispatchedHandlingUnitLpns") instanceof List<?> lpns) {
+            for (Object lpnObj : lpns) {
+                String lpn = String.valueOf(lpnObj);
+                inventoryService.queryBalances(null, null, lpn).stream()
+                        .filter(b -> b.getReservedQty() != null && b.getReservedQty() > 0.0)
+                        .forEach(bal -> inventoryService.consumeStock(
+                                "SHIPMENT", shipmentNumber, bal.getLocationCode(), bal.getLpn(),
+                                bal.getSkuCode(), bal.getLotNumber(), bal.getReservedQty(),
+                                true, "KAFKA_DISPATCH_CONSUMER"
+                        ));
+            }
+        }
     }
 }

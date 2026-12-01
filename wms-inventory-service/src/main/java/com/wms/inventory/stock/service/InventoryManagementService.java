@@ -657,4 +657,359 @@ public class InventoryManagementService {
         }
         return wh;
     }
+
+    /**
+     * Applies a supervisor-approved Cycle Count variance (positive gain or negative shrinkage)
+     * to InventoryBalance and appends an immutable CYCLE_COUNT transaction ledger entry.
+     */
+    @Transactional
+    public InventoryBalance applyCycleCountAdjustment(
+            String countNumber,
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String uom,
+            String lotNumber,
+            double varianceQty,
+            String reasonCode,
+            String approvedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        if (Math.abs(varianceQty) < 0.0001) {
+            return getOrCreateBalance(tenantId, warehouseId, locationCode, lpn, skuCode, uom, normalizedLot, null);
+        }
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = getOrCreateBalance(
+                    tenantId, warehouseId, locationCode, lpn, skuCode, uom, normalizedLot, null);
+
+            double currentAvail = balance.getAvailableQty() != null ? balance.getAvailableQty() : 0.0;
+            double updatedAvail = currentAvail + varianceQty;
+            if (updatedAvail < -0.001) {
+                throw new IllegalStateException(String.format(
+                        "Cycle count negative variance (%.2f) exceeds availableQty (%.2f) at bin %s LPN %s",
+                        varianceQty, currentAvail, locationCode, lpn
+                ));
+            }
+
+            balance.setAvailableQty(Math.max(0.0, Math.round(updatedAvail * 1000.0) / 1000.0));
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            recordLedger(
+                    tenantId,
+                    warehouseId,
+                    "CYCLE_COUNT",
+                    "CYCLE_COUNT_ORDER",
+                    countNumber,
+                    skuCode,
+                    saved.getUom(),
+                    lpn,
+                    normalizedLot,
+                    varianceQty < 0 ? locationCode : "CYCLE_COUNT_GAIN",
+                    varianceQty > 0 ? locationCode : "CYCLE_COUNT_LOSS",
+                    Math.abs(varianceQty),
+                    "AVAILABLE",
+                    reasonCode != null && !reasonCode.isBlank() ? reasonCode : "CYCLE_COUNT_VARIANCE",
+                    approvedBy
+            );
+
+            emitInventoryEvent(
+                    tenantId,
+                    warehouseId,
+                    "INVENTORY_ADJUSTED",
+                    saved,
+                    locationCode,
+                    locationCode,
+                    varianceQty
+            );
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Applies a reconciled Stock Take (Full Physical Inventory) variance—including newly discovered
+     * unrecorded stock—to InventoryBalance and appends an immutable STOCK_TAKE ledger entry.
+     */
+    @Transactional
+    public InventoryBalance applyStockTakeAdjustment(
+            String campaignNumber,
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String uom,
+            String lotNumber,
+            double varianceQty,
+            String reasonCode,
+            String approvedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        if (Math.abs(varianceQty) < 0.0001) {
+            return getOrCreateBalance(tenantId, warehouseId, locationCode, lpn, skuCode, uom, normalizedLot, null);
+        }
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = getOrCreateBalance(
+                    tenantId, warehouseId, locationCode, lpn, skuCode, uom, normalizedLot, null);
+
+            double currentAvail = balance.getAvailableQty() != null ? balance.getAvailableQty() : 0.0;
+            double updatedAvail = currentAvail + varianceQty;
+            if (updatedAvail < -0.001) {
+                throw new IllegalStateException(String.format(
+                        "Stock take negative variance (%.2f) exceeds availableQty (%.2f) at bin %s LPN %s",
+                        varianceQty, currentAvail, locationCode, lpn
+                ));
+            }
+
+            balance.setAvailableQty(Math.max(0.0, Math.round(updatedAvail * 1000.0) / 1000.0));
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            recordLedger(
+                    tenantId,
+                    warehouseId,
+                    "STOCK_TAKE",
+                    "STOCK_TAKE_CAMPAIGN",
+                    campaignNumber,
+                    skuCode,
+                    saved.getUom(),
+                    lpn,
+                    normalizedLot,
+                    varianceQty < 0 ? locationCode : "STOCK_TAKE_GAIN",
+                    varianceQty > 0 ? locationCode : "STOCK_TAKE_LOSS",
+                    Math.abs(varianceQty),
+                    "AVAILABLE",
+                    reasonCode != null && !reasonCode.isBlank() ? reasonCode : "STOCK_TAKE_RECONCILIATION",
+                    approvedBy
+            );
+
+            emitInventoryEvent(
+                    tenantId,
+                    warehouseId,
+                    "STOCK_TAKE_ADJUSTMENT_POSTED",
+                    saved,
+                    locationCode,
+                    locationCode,
+                    varianceQty
+            );
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+    /**
+     * Dispatches available stock from the origin warehouse into the inTransitQty bucket
+     * for an Inter-Warehouse Stock Transfer.
+     */
+    @Transactional
+    public InventoryBalance dispatchInterWarehouseStock(
+            String transferNumber,
+            String sourceLocationCode,
+            String sourceLpn,
+            String skuCode,
+            String lotNumber,
+            double quantity,
+            String destinationWarehouseId,
+            String performedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String sourceWarehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance source = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, sourceWarehouseId, sourceLocationCode, sourceLpn, skuCode, normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException(String.format(
+                            "Source stock not found in warehouse %s at bin=%s lpn=%s sku=%s lot=%s",
+                            sourceWarehouseId, sourceLocationCode, sourceLpn, skuCode, normalizedLot
+                    )));
+
+            if (source.getAvailableQty() + 0.001 < quantity) {
+                throw new IllegalStateException(String.format(
+                        "Insufficient availableQty (%.2f) at %s for inter-warehouse dispatch of %.2f",
+                        source.getAvailableQty(), sourceLocationCode, quantity
+                ));
+            }
+
+            source.setAvailableQty(Math.max(0.0, Math.round((source.getAvailableQty() - quantity) * 1000.0) / 1000.0));
+            double currentTransit = source.getInTransitQty() != null ? source.getInTransitQty() : 0.0;
+            source.setInTransitQty(Math.round((currentTransit + quantity) * 1000.0) / 1000.0);
+            source.setLastMovementAt(Instant.now());
+            source.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(source);
+
+            recordLedger(
+                    tenantId,
+                    sourceWarehouseId,
+                    "IN_TRANSIT_DISPATCH",
+                    "STOCK_TRANSFER_ORDER",
+                    transferNumber,
+                    skuCode,
+                    saved.getUom(),
+                    sourceLpn,
+                    normalizedLot,
+                    sourceLocationCode,
+                    "IN_TRANSIT_TO_" + destinationWarehouseId,
+                    quantity,
+                    "IN_TRANSIT",
+                    "INTER_WAREHOUSE_DISPATCH",
+                    performedBy
+            );
+
+            emitInventoryEvent(
+                    tenantId,
+                    sourceWarehouseId,
+                    "INVENTORY_IN_TRANSIT_DISPATCHED",
+                    saved,
+                    sourceLocationCode,
+                    "IN_TRANSIT_TO_" + destinationWarehouseId,
+                    quantity
+            );
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Receives an Inter-Warehouse Stock Transfer at the destination warehouse:
+     * Clears inTransitQty on the origin warehouse balance and books received good/damaged
+     * quantities into the destination warehouse receiving/staging location.
+     */
+    @Transactional
+    public InventoryBalance receiveInterWarehouseStock(
+            String transferNumber,
+            String sourceWarehouseId,
+            String sourceLocationCode,
+            String sourceLpn,
+            String destinationWarehouseId,
+            String destinationLocationCode,
+            String destinationLpn,
+            String skuCode,
+            String uom,
+            String lotNumber,
+            LocalDate expiryDate,
+            double dispatchedQty,
+            double receivedGoodQty,
+            double receivedDamagedQty,
+            boolean holdForQc,
+            String performedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            // 1. Clear inTransitQty from origin warehouse balance
+            balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, sourceWarehouseId, sourceLocationCode, sourceLpn, skuCode, normalizedLot)
+                    .ifPresent(originBal -> {
+                        double transit = originBal.getInTransitQty() != null ? originBal.getInTransitQty() : 0.0;
+                        originBal.setInTransitQty(Math.max(0.0, Math.round((transit - dispatchedQty) * 1000.0) / 1000.0));
+                        originBal.setLastMovementAt(Instant.now());
+                        balanceRepository.save(originBal);
+                    });
+
+            // 2. Book received stock into destination warehouse balance
+            String effectiveDestLpn = (destinationLpn != null && !destinationLpn.isBlank())
+                    ? destinationLpn.trim()
+                    : sourceLpn;
+
+            InventoryBalance destBal = getOrCreateBalance(
+                    tenantId, destinationWarehouseId, destinationLocationCode, effectiveDestLpn,
+                    skuCode, uom, normalizedLot, expiryDate);
+
+            if (receivedGoodQty > 0.0) {
+                if (holdForQc) {
+                    destBal.setBlockedQty(Math.round((destBal.getBlockedQty() + receivedGoodQty) * 1000.0) / 1000.0);
+                    destBal.setStockStatus("QC_HOLD");
+                    destBal.setHoldReason("Pending destination QC on transfer " + transferNumber);
+                } else {
+                    destBal.setAvailableQty(Math.round((destBal.getAvailableQty() + receivedGoodQty) * 1000.0) / 1000.0);
+                    destBal.setStockStatus("AVAILABLE");
+                }
+
+                recordLedger(
+                        tenantId,
+                        destinationWarehouseId,
+                        "IN_TRANSIT_RECEIVE",
+                        "STOCK_TRANSFER_ORDER",
+                        transferNumber,
+                        skuCode,
+                        destBal.getUom(),
+                        effectiveDestLpn,
+                        normalizedLot,
+                        "IN_TRANSIT_FROM_" + sourceWarehouseId,
+                        destinationLocationCode,
+                        receivedGoodQty,
+                        holdForQc ? "BLOCKED" : "AVAILABLE",
+                        "INTER_WAREHOUSE_RECEIPT",
+                        performedBy
+                );
+            }
+
+            if (receivedDamagedQty > 0.0) {
+                destBal.setBlockedQty(Math.round((destBal.getBlockedQty() + receivedDamagedQty) * 1000.0) / 1000.0);
+                if (receivedGoodQty <= 0.0) {
+                    destBal.setStockStatus("DAMAGED_HOLD");
+                    destBal.setHoldReason("Damaged during transfer " + transferNumber);
+                }
+
+                recordLedger(
+                        tenantId,
+                        destinationWarehouseId,
+                        "IN_TRANSIT_RECEIVE_DAMAGED",
+                        "STOCK_TRANSFER_ORDER",
+                        transferNumber,
+                        skuCode,
+                        destBal.getUom(),
+                        effectiveDestLpn,
+                        normalizedLot,
+                        "IN_TRANSIT_FROM_" + sourceWarehouseId,
+                        destinationLocationCode,
+                        receivedDamagedQty,
+                        "BLOCKED",
+                        "DAMAGED_IN_TRANSIT",
+                        performedBy
+                );
+            }
+
+            destBal.setLastMovementAt(Instant.now());
+            destBal.recalculateOnHand();
+            InventoryBalance savedDest = balanceRepository.save(destBal);
+
+            emitInventoryEvent(
+                    tenantId,
+                    destinationWarehouseId,
+                    "INVENTORY_IN_TRANSIT_RECEIVED",
+                    savedDest,
+                    "IN_TRANSIT_FROM_" + sourceWarehouseId,
+                    destinationLocationCode,
+                    receivedGoodQty + receivedDamagedQty
+            );
+            return savedDest;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
 }

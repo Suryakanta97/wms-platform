@@ -1,6 +1,10 @@
 server:
   port: 8088
 
+wms:
+  services:
+    catalog-url: ${CATALOG_SERVICE_URI:http://localhost:8083}
+
 spring:
   application:
     name: wms-picking-service
