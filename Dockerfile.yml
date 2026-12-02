@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1.7
+FROM maven:3.9.9-eclipse-temurin-21-alpine AS builder
+WORKDIR /build
+  
+  # Copy reactor POM and module POMs first for Docker layer caching
+COPY pom.xml .
+COPY wms-common/pom.xml wms-common/
+COPY wms-api-gateway/pom.xml wms-api-gateway/
+COPY wms-tenant-service/pom.xml wms-tenant-service/
+COPY wms-rules-service/pom.xml wms-rules-service/
+COPY wms-catalog-service/pom.xml wms-catalog-service/
+COPY wms-inbound-service/pom.xml wms-inbound-service/
+COPY wms-inventory-service/pom.xml wms-inventory-service/
+COPY wms-putaway-service/pom.xml wms-putaway-service/
+COPY wms-order-service/pom.xml wms-order-service/
+COPY wms-picking-service/pom.xml wms-picking-service/
+COPY wms-shipping-service/pom.xml wms-shipping-service/
+COPY wms-analytics-service/pom.xml wms-analytics-service/
+
+RUN mvn dependency:go-offline -B
+  
+  # Copy full source and build all modules
+COPY . .
+RUN mvn clean package -DskipTests -B
+
+FROM eclipse-temurin:21-jre-alpine
+ARG SERVICE_NAME
+ENV SERVICE_NAME=${SERVICE_NAME}
+
+RUN addgroup -S wms && adduser -S wms -G wms && apk add --no-cache curl
+USER wms:wms
+WORKDIR /app
+
+COPY --from=builder /build/${SERVICE_NAME}/target/*.jar /app/app.jar
+
+ENTRYPOINT ["java", "-XX:+UseG1GC", "-XX:MaxRAMPercentage=75.0", "-jar", "/app/app.jar"]

@@ -14,6 +14,10 @@
     <description>Tenant onboarding, RBAC, warehouse hierarchy, feature flags</description>
     <dependencies>
         <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+        </dependency>
+        <dependency>
             <groupId>com.wms.platform</groupId>
             <artifactId>wms-common</artifactId>
         </dependency>

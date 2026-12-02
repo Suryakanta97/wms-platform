@@ -1,6 +1,13 @@
 server:
   port: 8081
 
+wms:
+  services:
+    inventory-url: ${INVENTORY_SERVICE_URI:http://localhost:8085}
+    order-url: ${ORDER_SERVICE_URI:http://localhost:8087}
+    shipping-url: ${SHIPPING_SERVICE_URI:http://localhost:8089}
+    analytics-url: ${ANALYTICS_SERVICE_URI:http://localhost:8090}
+
 spring:
   application:
     name: wms-tenant-service
@@ -13,6 +20,13 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+  kafka:
+    bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: wms-tenant-webhook-dispatcher-group
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
 management:
   endpoints:
     web:

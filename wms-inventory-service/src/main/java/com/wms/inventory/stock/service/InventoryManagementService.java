@@ -1012,4 +1012,298 @@ public class InventoryManagementService {
         }
     }
 
+    /**
+     * Reserves available component or parent-kit stock for a Kitting / De-Kitting Work Order
+     * (shifts quantity from availableQty to reservedQty).
+     */
+    @Transactional
+    public InventoryBalance reserveForKittingWorkOrder(
+            String workOrderNumber,
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String lotNumber,
+            double quantity,
+            String performedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, warehouseId, locationCode, lpn, skuCode, normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException(String.format(
+                            "Stock not found for kitting reservation at bin=%s lpn=%s sku=%s lot=%s",
+                            locationCode, lpn, skuCode, normalizedLot
+                    )));
+
+            if (balance.getAvailableQty() + 0.001 < quantity) {
+                throw new IllegalStateException(String.format(
+                        "Insufficient availableQty (%.2f) at %s for kitting reservation of %.2f",
+                        balance.getAvailableQty(), locationCode, quantity
+                ));
+            }
+
+            balance.setAvailableQty(Math.max(0.0, Math.round((balance.getAvailableQty() - quantity) * 1000.0) / 1000.0));
+            balance.setReservedQty(Math.round((balance.getReservedQty() + quantity) * 1000.0) / 1000.0);
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            recordLedger(
+                    tenantId,
+                    warehouseId,
+                    "KIT_RESERVE",
+                    "KITTING_WORK_ORDER",
+                    workOrderNumber,
+                    skuCode,
+                    saved.getUom(),
+                    lpn,
+                    normalizedLot,
+                    locationCode,
+                    locationCode,
+                    quantity,
+                    "RESERVED",
+                    "KITTING_COMPONENT_ALLOCATED",
+                    performedBy
+            );
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Releases previously reserved kitting stock back to availableQty (used on cancellation or partial release).
+     */
+    @Transactional
+    public InventoryBalance releaseKittingReservation(
+            String workOrderNumber,
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String lotNumber,
+            double quantity,
+            String performedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, warehouseId, locationCode, lpn, skuCode, normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException(String.format(
+                            "Reserved kitting stock not found at bin=%s lpn=%s sku=%s lot=%s",
+                            locationCode, lpn, skuCode, normalizedLot
+                    )));
+
+            double releasable = Math.min(balance.getReservedQty(), quantity);
+            balance.setReservedQty(Math.max(0.0, Math.round((balance.getReservedQty() - releasable) * 1000.0) / 1000.0));
+            balance.setAvailableQty(Math.round((balance.getAvailableQty() + releasable) * 1000.0) / 1000.0);
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            recordLedger(
+                    tenantId,
+                    warehouseId,
+                    "KIT_RESERVE_RELEASE",
+                    "KITTING_WORK_ORDER",
+                    workOrderNumber,
+                    skuCode,
+                    saved.getUom(),
+                    lpn,
+                    normalizedLot,
+                    locationCode,
+                    locationCode,
+                    releasable,
+                    "AVAILABLE",
+                    "KITTING_RESERVATION_RELEASED",
+                    performedBy
+            );
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Consumes reserved components (during KIT_ASSEMBLY) or reserved parent kits (during DEKIT_DISASSEMBLY)
+     * from reservedQty and recalculates onHandQty.
+     */
+    @Transactional
+    public InventoryBalance consumeReservedKittingStock(
+            String workOrderNumber,
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String lotNumber,
+            double quantity,
+            String transactionType,
+            String stationCode,
+            String performedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance balance = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, warehouseId, locationCode, lpn, skuCode, normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException(String.format(
+                            "Reserved kitting stock not found for consumption at bin=%s lpn=%s sku=%s lot=%s",
+                            locationCode, lpn, skuCode, normalizedLot
+                    )));
+
+            if (balance.getReservedQty() + 0.001 < quantity) {
+                throw new IllegalStateException(String.format(
+                        "Insufficient reservedQty (%.2f) at %s to consume %.2f for work order %s",
+                        balance.getReservedQty(), locationCode, quantity, workOrderNumber
+                ));
+            }
+
+            balance.setReservedQty(Math.max(0.0, Math.round((balance.getReservedQty() - quantity) * 1000.0) / 1000.0));
+            balance.setLastMovementAt(Instant.now());
+            balance.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(balance);
+
+            recordLedger(
+                    tenantId,
+                    warehouseId,
+                    transactionType,
+                    "KITTING_WORK_ORDER",
+                    workOrderNumber,
+                    skuCode,
+                    saved.getUom(),
+                    lpn,
+                    normalizedLot,
+                    locationCode,
+                    stationCode,
+                    quantity,
+                    "CONSUMED",
+                    transactionType,
+                    performedBy
+            );
+
+            emitInventoryEvent(
+                    tenantId,
+                    warehouseId,
+                    "INVENTORY_KITTING_CONSUMED",
+                    saved,
+                    locationCode,
+                    stationCode,
+                    quantity
+            );
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
+    /**
+     * Books newly assembled finished kits (KIT_FINISHED_PRODUCED) or recovered de-kitted components
+     * (DEKIT_COMPONENT_RETURNED) into target staging/storage InventoryBalance.
+     */
+    @Transactional
+    public InventoryBalance produceKittingOutputStock(
+            String workOrderNumber,
+            String targetLocationCode,
+            String targetLpn,
+            String skuCode,
+            String uom,
+            String lotNumber,
+            LocalDate expiryDate,
+            double goodQty,
+            double damagedQty,
+            String transactionType,
+            String stationCode,
+            String performedBy) {
+
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance dest = getOrCreateBalance(
+                    tenantId, warehouseId, targetLocationCode, targetLpn, skuCode, uom, normalizedLot, expiryDate);
+
+            if (goodQty > 0.0) {
+                dest.setAvailableQty(Math.round((dest.getAvailableQty() + goodQty) * 1000.0) / 1000.0);
+                dest.setStockStatus("AVAILABLE");
+                recordLedger(
+                        tenantId,
+                        warehouseId,
+                        transactionType,
+                        "KITTING_WORK_ORDER",
+                        workOrderNumber,
+                        skuCode,
+                        dest.getUom(),
+                        targetLpn,
+                        normalizedLot,
+                        stationCode,
+                        targetLocationCode,
+                        goodQty,
+                        "AVAILABLE",
+                        transactionType,
+                        performedBy
+                );
+            }
+
+            if (damagedQty > 0.0) {
+                dest.setBlockedQty(Math.round((dest.getBlockedQty() + damagedQty) * 1000.0) / 1000.0);
+                if (goodQty <= 0.0) {
+                    dest.setStockStatus("DAMAGED_HOLD");
+                    dest.setHoldReason("Damaged during de-kitting work order " + workOrderNumber);
+                }
+                recordLedger(
+                        tenantId,
+                        warehouseId,
+                        "DEKIT_COMPONENT_DAMAGED",
+                        "KITTING_WORK_ORDER",
+                        workOrderNumber,
+                        skuCode,
+                        dest.getUom(),
+                        targetLpn,
+                        normalizedLot,
+                        stationCode,
+                        targetLocationCode,
+                        damagedQty,
+                        "BLOCKED",
+                        "DEKIT_DAMAGED_RECOVERY",
+                        performedBy
+                );
+            }
+
+            dest.setLastMovementAt(Instant.now());
+            dest.recalculateOnHand();
+            InventoryBalance saved = balanceRepository.save(dest);
+
+            emitInventoryEvent(
+                    tenantId,
+                    warehouseId,
+                    "INVENTORY_KITTING_PRODUCED",
+                    saved,
+                    stationCode,
+                    targetLocationCode,
+                    goodQty + damagedQty
+            );
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
+
 }

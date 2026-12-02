@@ -1,0 +1,702 @@
+# ==============================================================================
+# API Gateway (Port 8080)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-api-gateway
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-api-gateway
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-api-gateway
+  namespace: wms-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: wms-api-gateway
+  template:
+    metadata:
+      labels:
+        app: wms-api-gateway
+    spec:
+      containers:
+        - name: wms-api-gateway
+          image: wms-platform/wms-api-gateway:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8080"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+---
+# ==============================================================================
+# Tenant & Security Service (Port 8081 -> wms_tenant_db)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-tenant-service
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-tenant-service
+  ports:
+    - port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-tenant-service
+  namespace: wms-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wms-tenant-service
+  template:
+    metadata:
+      labels:
+        app: wms-tenant-service
+    spec:
+      containers:
+        - name: wms-tenant-service
+          image: wms-platform/wms-tenant-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8081
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8081"
+            - name: SPRING_DATA_MONGODB_URI
+              value: "mongodb://mongodb-0.mongodb.wms-platform.svc.cluster.local:27017/wms_tenant_db?replicaSet=rs0"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+---
+# ==============================================================================
+# Rules Service (Port 8082 -> wms_rules_db)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-rules-service
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-rules-service
+  ports:
+    - port: 8082
+      targetPort: 8082
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-rules-service
+  namespace: wms-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wms-rules-service
+  template:
+    metadata:
+      labels:
+        app: wms-rules-service
+    spec:
+      containers:
+        - name: wms-rules-service
+          image: wms-platform/wms-rules-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8082
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8082"
+            - name: SPRING_DATA_MONGODB_URI
+              value: "mongodb://mongodb-0.mongodb.wms-platform.svc.cluster.local:27017/wms_rules_db?replicaSet=rs0"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8082
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+---
+# ==============================================================================
+# Catalog Service (Port 8083 -> wms_catalog_db)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-catalog-service
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-catalog-service
+  ports:
+    - port: 8083
+      targetPort: 8083
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-catalog-service
+  namespace: wms-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wms-catalog-service
+    spec:
+      containers:
+        - name: wms-catalog-service
+          image: wms-platform/wms-catalog-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8083
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8083"
+            - name: SPRING_DATA_MONGODB_URI
+              value: "mongodb://mongodb-0.mongodb.wms-platform.svc.cluster.local:27017/wms_catalog_db?replicaSet=rs0"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8083
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+---
+# ==============================================================================
+# Inbound & RMA Service (Port 8084 -> wms_inbound_db)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-inbound-service
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-inbound-service
+  ports:
+    - port: 8084
+      targetPort: 8084
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-inbound-service
+  namespace: wms-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wms-inbound-service
+  template:
+    metadata:
+      labels:
+        app: wms-inbound-service
+    spec:
+      containers:
+        - name: wms-inbound-service
+          image: wms-platform/wms-inbound-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8084
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8084"
+            - name: SPRING_DATA_MONGODB_URI
+              value: "mongodb://mongodb-0.mongodb.wms-platform.svc.cluster.local:27017/wms_inbound_db?replicaSet=rs0"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8084
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+---
+# ==============================================================================
+# Inventory & Kitting Service (Port 8085 -> wms_inventory_db)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-inventory-service
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-inventory-service
+  ports:
+    - port: 8085
+      targetPort: 8085
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-inventory-service
+  namespace: wms-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: wms-inventory-service
+  template:
+    metadata:
+      labels:
+        app: wms-inventory-service
+    spec:
+      containers:
+        - name: wms-inventory-service
+          image: wms-platform/wms-inventory-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8085
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8085"
+            - name: SPRING_DATA_MONGODB_URI
+              value: "mongodb://mongodb-0.mongodb.wms-platform.svc.cluster.local:27017/wms_inventory_db?replicaSet=rs0"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8085
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "300m"
+              memory: "512Mi"
+            limits:
+              cpu: "1500m"
+              memory: "1536Mi"
+---
+# ==============================================================================
+# Putaway, Replenishment & Slotting Service (Port 8086 -> wms_putaway_db)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-putaway-service
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-putaway-service
+  ports:
+    - port: 8086
+      targetPort: 8086
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-putaway-service
+  namespace: wms-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wms-putaway-service
+  template:
+    metadata:
+      labels:
+        app: wms-putaway-service
+    spec:
+      containers:
+        - name: wms-putaway-service
+          image: wms-platform/wms-putaway-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8086
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8086"
+            - name: SPRING_DATA_MONGODB_URI
+              value: "mongodb://mongodb-0.mongodb.wms-platform.svc.cluster.local:27017/wms_putaway_db?replicaSet=rs0"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8086
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+---
+# ==============================================================================
+# Order & Wave Management Service (Port 8087 -> wms_order_db)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-order-service
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-order-service
+  ports:
+    - port: 8087
+      targetPort: 8087
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-order-service
+  namespace: wms-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: wms-order-service
+  template:
+    metadata:
+      labels:
+        app: wms-order-service
+    spec:
+      containers:
+        - name: wms-order-service
+          image: wms-platform/wms-order-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8087
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8087"
+            - name: SPRING_DATA_MONGODB_URI
+              value: "mongodb://mongodb-0.mongodb.wms-platform.svc.cluster.local:27017/wms_order_db?replicaSet=rs0"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8087
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+---
+# ==============================================================================
+# Picking, Packing & WCS Robotics Service (Port 8088 -> wms_picking_db)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-picking-service
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-picking-service
+  ports:
+    - port: 8088
+      targetPort: 8088
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-picking-service
+  namespace: wms-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: wms-picking-service
+  template:
+    metadata:
+      labels:
+        app: wms-picking-service
+    spec:
+      containers:
+        - name: wms-picking-service
+          image: wms-platform/wms-picking-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8088
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8088"
+            - name: SPRING_DATA_MONGODB_URI
+              value: "mongodb://mongodb-0.mongodb.wms-platform.svc.cluster.local:27017/wms_picking_db?replicaSet=rs0"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8088
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+---
+# ==============================================================================
+# Shipping, Printers, EDI & Yard Service (Port 8089 -> wms_shipping_db)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-shipping-service
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-shipping-service
+  ports:
+    - port: 8089
+      targetPort: 8089
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-shipping-service
+  namespace: wms-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wms-shipping-service
+  template:
+    metadata:
+      labels:
+        app: wms-shipping-service
+    spec:
+      containers:
+        - name: wms-shipping-service
+          image: wms-platform/wms-shipping-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8089
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8089"
+            - name: SPRING_DATA_MONGODB_URI
+              value: "mongodb://mongodb-0.mongodb.wms-platform.svc.cluster.local:27017/wms_shipping_db?replicaSet=rs0"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8089
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+---
+# ==============================================================================
+# Analytics, 3PL Billing, Labor, AI & Ops Service (Port 8090 -> wms_analytics_db)
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: wms-analytics-service
+  namespace: wms-platform
+spec:
+  selector:
+    app: wms-analytics-service
+  ports:
+    - port: 8090
+      targetPort: 8090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wms-analytics-service
+  namespace: wms-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wms-analytics-service
+  template:
+    metadata:
+      labels:
+        app: wms-analytics-service
+    spec:
+      containers:
+        - name: wms-analytics-service
+          image: wms-platform/wms-analytics-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8090
+          envFrom:
+            - configMapRef:
+                name: wms-platform-config
+            - secretRef:
+                name: wms-platform-secrets
+          env:
+            - name: SERVER_PORT
+              value: "8090"
+            - name: SPRING_DATA_MONGODB_URI
+              value: "mongodb://mongodb-0.mongodb.wms-platform.svc.cluster.local:27017/wms_analytics_db?replicaSet=rs0"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8090
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "300m"
+              memory: "512Mi"
+            limits:
+              cpu: "1500m"
+              memory: "1536Mi"
+---
+# ==============================================================================
+# Horizontal Pod Autoscalers for High-Throughput Execution Tiers
+# ==============================================================================
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: wms-api-gateway-hpa
+  namespace: wms-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: wms-api-gateway
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 75
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: wms-inventory-service-hpa
+  namespace: wms-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: wms-inventory-service
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 75
