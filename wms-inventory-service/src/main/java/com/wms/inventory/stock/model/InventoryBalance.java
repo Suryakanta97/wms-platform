@@ -61,6 +61,8 @@ public class InventoryBalance extends TenantAwareDocument {
 
     // Customer-specific attributes (e.g., dyeLot, actualGsm, rollLengthMeters, coldChainTemp)
     private Map<String, Object> customAttributes;
+    // 15-Attribute Lottable Metadata (lottable01 .. lottable15) propagated from ASN / GRN
+    private Map<String, Object> lottables = new java.util.LinkedHashMap<>();
 
     public void recalculateOnHand() {
         double avail = availableQty != null ? availableQty : 0.0;

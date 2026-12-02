@@ -1,6 +1,10 @@
 server:
   port: 8084
 
+wms:
+  services:
+    inventory-url: ${INVENTORY_SERVICE_URI:http://localhost:8085}
+
 spring:
   application:
     name: wms-inbound-service

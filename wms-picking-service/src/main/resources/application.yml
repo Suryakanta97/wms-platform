@@ -4,6 +4,7 @@ server:
 wms:
   services:
     catalog-url: ${CATALOG_SERVICE_URI:http://localhost:8083}
+    shipping-url: ${SHIPPING_SERVICE_URI:http://localhost:8089}
 
 spring:
   application:

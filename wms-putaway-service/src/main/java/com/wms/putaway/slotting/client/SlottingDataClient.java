@@ -125,4 +125,30 @@ public class SlottingDataClient {
         }
         return List.of();
     }
+
+    /**
+     * Fetches SKU physical dimensions, weight, and item/storage type from wms-catalog-service (Module 03)
+     * so SuggestedLocationEngineService can size and match incoming putaway units automatically.
+     */
+    @SuppressWarnings("unchecked")
+    public SnapshotRow fetchSkuMetadata(String tenantId, String warehouseId, String skuCode) {
+        try {
+            Map<String, Object> response = catalogClient.get()
+                    .uri("/api/v1/catalog/items/{skuCode}", skuCode.trim())
+                    .header("X-Tenant-Id", tenantId)
+                    .header("X-Warehouse-Id", warehouseId)
+                    .retrieve()
+                    .body(Map.class);
+
+            if (response != null && response.get("data") instanceof Map<?, ?> dataMap) {
+                SnapshotRow row = new SnapshotRow();
+                dataMap.forEach((k, v) -> row.put(String.valueOf(k), v));
+                return row;
+            }
+        } catch (Exception ex) {
+            log.debug("Catalog SKU lookup fallback for sku={} (tenant={} wh={}): {}",
+                    skuCode, tenantId, warehouseId, ex.getMessage());
+        }
+        return new SnapshotRow();
+    }
 }

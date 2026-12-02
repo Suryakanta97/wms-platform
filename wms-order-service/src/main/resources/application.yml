@@ -5,6 +5,7 @@ wms:
   services:
     rules-url: ${RULES_SERVICE_URI:http://localhost:8082}
     inventory-url: ${INVENTORY_SERVICE_URI:http://localhost:8085}
+    picking-url: ${PICKING_SERVICE_URI:http://localhost:8088}
 
 spring:
   application:

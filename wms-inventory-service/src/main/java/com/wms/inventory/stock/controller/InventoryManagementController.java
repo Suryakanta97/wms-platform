@@ -14,6 +14,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/v1/inventory")
@@ -29,6 +30,24 @@ public class InventoryManagementController {
             @RequestParam(required = false) String lpn) {
         return ResponseEntity.ok(ApiResponse.ok(
                 inventoryService.queryBalances(skuCode, locationCode, lpn), "Inventory balances retrieved"));
+    }
+
+    @PostMapping("/balances/lottables")
+    public ResponseEntity<ApiResponse<InventoryBalance>> updateBalanceLottables(
+            @RequestBody Map<String, Object> body) {
+        String locationCode = String.valueOf(body.get("locationCode"));
+        String lpn = String.valueOf(body.get("lpn"));
+        String skuCode = String.valueOf(body.get("skuCode"));
+        String lotNumber = String.valueOf(body.getOrDefault("lotNumber", "NONE"));
+
+        Map<String, Object> lottables = new java.util.LinkedHashMap<>();
+        if (body.get("lottables") instanceof Map<?, ?> rawMap) {
+            rawMap.forEach((k, v) -> lottables.put(String.valueOf(k), v));
+        }
+
+        return ResponseEntity.ok(ApiResponse.ok(
+                inventoryService.updateBalanceLottables(locationCode, lpn, skuCode, lotNumber, lottables),
+                "15-Lottable attributes updated on inventory balance"));
     }
 
     @GetMapping("/summary/{skuCode}")
@@ -82,5 +101,42 @@ public class InventoryManagementController {
     public ResponseEntity<ApiResponse<InventoryBalance>> unblock(@Valid @RequestBody StockBlockRequest request) {
         return ResponseEntity.ok(ApiResponse.ok(
                 inventoryService.unblockStock(request), "Inventory unblocked"));
+    }
+
+    @PostMapping("/receipts/inbound")
+    public ResponseEntity<ApiResponse<InventoryBalance>> bookInboundReceipt(
+            @RequestBody Map<String, Object> body) {
+        String sourceDocType = String.valueOf(body.getOrDefault("sourceDocType", "GRN"));
+        String sourceDocNumber = String.valueOf(body.getOrDefault("sourceDocNumber", "GRN-DIRECT"));
+        String ownerCustomerCode = body.get("ownerCustomerCode") != null
+                ? String.valueOf(body.get("ownerCustomerCode"))
+                : null;
+        String locationCode = String.valueOf(body.get("locationCode"));
+        String lpn = String.valueOf(body.get("lpn"));
+        String skuCode = String.valueOf(body.get("skuCode"));
+        String uom = String.valueOf(body.getOrDefault("uom", "EACH"));
+        String lotNumber = String.valueOf(body.getOrDefault("lotNumber", "NONE"));
+
+        java.time.LocalDate expiryDate = null;
+        if (body.get("expiryDate") != null && !String.valueOf(body.get("expiryDate")).isBlank()
+                && !"null".equalsIgnoreCase(String.valueOf(body.get("expiryDate")))) {
+            expiryDate = java.time.LocalDate.parse(String.valueOf(body.get("expiryDate")));
+        }
+
+        double goodQty = body.get("goodQty") != null ? Double.parseDouble(String.valueOf(body.get("goodQty"))) : 0.0;
+        double damagedQty = body.get("damagedQty") != null ? Double.parseDouble(String.valueOf(body.get("damagedQty"))) : 0.0;
+        String disposition = String.valueOf(body.getOrDefault("dispositionStatus", "READY_FOR_PUTAWAY"));
+        String performedBy = String.valueOf(body.getOrDefault("performedBy", "OP_RCV_01"));
+
+        Map<String, Object> lottables = new java.util.LinkedHashMap<>();
+        if (body.get("lottables") instanceof Map<?, ?> rawMap) {
+            rawMap.forEach((k, v) -> lottables.put(String.valueOf(k), v));
+        }
+
+        InventoryBalance saved = inventoryService.bookInboundReceipt(
+                sourceDocType, sourceDocNumber, ownerCustomerCode, locationCode, lpn, skuCode, uom,
+                lotNumber, expiryDate, goodQty, damagedQty, disposition, performedBy, lottables
+        );
+        return ResponseEntity.ok(ApiResponse.ok(saved, "Inbound receipt booked with 15-Lottable metadata"));
     }
 }

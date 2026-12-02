@@ -18,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -35,8 +36,7 @@ public class InventoryManagementService {
     private final OutboxPublisher outboxPublisher;
 
     /**
-     * Books newly received goods or knitted fabric rolls into staging inventory.
-     * Routes QC_HOLD / DAMAGED_HOLD stock into blockedQty and READY_FOR_PUTAWAY stock into availableQty.
+     * Backward-compatible overload for callers without explicit owner or 15-lottable attributes.
      */
     @Transactional
     public InventoryBalance bookInboundReceipt(
@@ -52,6 +52,80 @@ public class InventoryManagementService {
             double damagedQty,
             String dispositionStatus,
             String performedBy) {
+        return bookInboundReceipt(
+                sourceDocType, sourceDocNumber, null, locationCode, lpn, skuCode, uom,
+                lotNumber, expiryDate, goodQty, damagedQty, dispositionStatus, performedBy, Map.of()
+        );
+    }
+
+    /**
+     * Backward-compatible overload for callers with lottables but no explicit owner.
+     */
+    @Transactional
+    public InventoryBalance bookInboundReceipt(
+            String sourceDocType,
+            String sourceDocNumber,
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String uom,
+            String lotNumber,
+            LocalDate expiryDate,
+            double goodQty,
+            double damagedQty,
+            String dispositionStatus,
+            String performedBy,
+            Map<String, Object> incomingLottables) {
+        return bookInboundReceipt(
+                sourceDocType, sourceDocNumber, null, locationCode, lpn, skuCode, uom,
+                lotNumber, expiryDate, goodQty, damagedQty, dispositionStatus, performedBy, incomingLottables
+        );
+    }
+
+    /**
+     * Books newly received goods and persists owner and lottable metadata atomically.
+     */
+    @Transactional
+    public InventoryBalance bookInboundReceipt(
+            String sourceDocType,
+            String sourceDocNumber,
+            String ownerCustomerCode,
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String uom,
+            String lotNumber,
+            LocalDate expiryDate,
+            double goodQty,
+            double damagedQty,
+            String dispositionStatus,
+            String performedBy,
+            Map<String, Object> incomingLottables) {
+
+        // Delegate to main implementation with ownerCustomerCode
+        return doBookInboundReceipt(sourceDocType, sourceDocNumber, ownerCustomerCode,
+                locationCode, lpn, skuCode, uom, lotNumber, expiryDate,
+                goodQty, damagedQty, dispositionStatus, performedBy, incomingLottables);
+    }
+
+    /**
+     * Main implementation that persists ownerCustomerCode and lottables atomically.
+     */
+    private InventoryBalance doBookInboundReceipt(
+            String sourceDocType,
+            String sourceDocNumber,
+            String ownerCustomerCode,
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String uom,
+            String lotNumber,
+            LocalDate expiryDate,
+            double goodQty,
+            double damagedQty,
+            String dispositionStatus,
+            String performedBy,
+            Map<String, Object> incomingLottables) {
 
         String tenantId = TenantContext.getTenantId();
         String warehouseId = requireWarehouseId();
@@ -62,6 +136,11 @@ public class InventoryManagementService {
         try {
             InventoryBalance balance = getOrCreateBalance(
                     tenantId, warehouseId, locationCode, lpn, skuCode, uom, normalizedLot, expiryDate);
+
+            // Persist owner customer code atomically with stock quantities
+            if (ownerCustomerCode != null && !ownerCustomerCode.isBlank()) {
+                balance.setOwnerCustomerCode(ownerCustomerCode.trim().toUpperCase());
+            }
 
             if (goodQty > 0.0) {
                 if ("QC_HOLD".equalsIgnoreCase(dispositionStatus)) {
@@ -93,6 +172,13 @@ public class InventoryManagementService {
                         skuCode, uom, lpn, normalizedLot, null, locationCode, damagedQty,
                         "BLOCKED", "DAMAGED_ON_RECEIPT", performedBy
                 );
+            }
+
+            if (incomingLottables != null && !incomingLottables.isEmpty()) {
+                if (balance.getLottables() == null) {
+                    balance.setLottables(new LinkedHashMap<>());
+                }
+                balance.getLottables().putAll(incomingLottables);
             }
 
             balance.setLastMovementAt(Instant.now());
@@ -170,6 +256,13 @@ public class InventoryManagementService {
                 quarantineBal.setBlockedQty(quarantineBal.getBlockedQty() + rejectedQty);
                 quarantineBal.setStockStatus("BLOCKED");
                 quarantineBal.setHoldReason("Rejected by QC Inspection " + inspectionNumber);
+                if (source.getLottables() != null && !source.getLottables().isEmpty()) {
+                    if (quarantineBal.getLottables() == null) {
+                        quarantineBal.setLottables(new LinkedHashMap<>());
+                    }
+                    quarantineBal.getLottables().putAll(source.getLottables());
+                }
+                quarantineBal.setOwnerCustomerCode(source.getOwnerCustomerCode());
                 quarantineBal.setLastMovementAt(Instant.now());
                 quarantineBal.recalculateOnHand();
                 balanceRepository.save(quarantineBal);
@@ -233,6 +326,13 @@ public class InventoryManagementService {
 
             dest.setAvailableQty(dest.getAvailableQty() + req.getQuantity());
             dest.setStockStatus("AVAILABLE");
+            if (source.getLottables() != null && !source.getLottables().isEmpty()) {
+                if (dest.getLottables() == null) {
+                    dest.setLottables(new LinkedHashMap<>());
+                }
+                dest.getLottables().putAll(source.getLottables());
+            }
+            dest.setOwnerCustomerCode(source.getOwnerCustomerCode());
             dest.setLastMovementAt(Instant.now());
             dest.recalculateOnHand();
             InventoryBalance savedDest = balanceRepository.save(dest);
@@ -811,6 +911,7 @@ public class InventoryManagementService {
             idempotencyService.releaseLock(tenantId, lockKey);
         }
     }
+
     /**
      * Dispatches available stock from the origin warehouse into the inTransitQty bucket
      * for an Inter-Warehouse Stock Transfer.
@@ -1306,4 +1407,46 @@ public class InventoryManagementService {
         }
     }
 
+    /**
+     * Stamps or updates 15-Lottable attributes (lottable01 .. lottable15) on an existing InventoryBalance.
+     */
+    @Transactional
+    public InventoryBalance updateBalanceLottables(
+            String locationCode,
+            String lpn,
+            String skuCode,
+            String lotNumber,
+            Map<String, Object> incomingLottables) {
+
+        String tenantId = TenantContext.getTenantId();
+        String warehouseId = requireWarehouseId();
+        String normalizedLot = normalizeLot(lotNumber);
+        String lockKey = "sku:" + skuCode;
+
+        acquireSkuLock(tenantId, lockKey);
+        try {
+            InventoryBalance bal = balanceRepository
+                    .findByTenantIdAndWarehouseIdAndLocationCodeAndLpnAndSkuCodeAndLotNumber(
+                            tenantId, warehouseId, locationCode, lpn, skuCode, normalizedLot)
+                    .orElseThrow(() -> new IllegalArgumentException(String.format(
+                            "Inventory balance not found at bin=%s lpn=%s sku=%s lot=%s",
+                            locationCode, lpn, skuCode, normalizedLot)));
+
+            if (incomingLottables != null && !incomingLottables.isEmpty()) {
+                if (bal.getLottables() == null) {
+                    bal.setLottables(new LinkedHashMap<>());
+                }
+                bal.getLottables().putAll(incomingLottables);
+            }
+
+            bal.setLastMovementAt(Instant.now());
+            InventoryBalance saved = balanceRepository.save(bal);
+
+            emitInventoryEvent(tenantId, warehouseId, "INVENTORY_LOTTABLE_UPDATED", saved,
+                    locationCode, locationCode, saved.getOnHandQty());
+            return saved;
+        } finally {
+            idempotencyService.releaseLock(tenantId, lockKey);
+        }
+    }
 }

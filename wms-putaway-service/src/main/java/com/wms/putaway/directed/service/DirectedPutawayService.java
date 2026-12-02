@@ -9,11 +9,14 @@ import com.wms.putaway.directed.dto.CompletePutawayRequest;
 import com.wms.putaway.directed.dto.CreatePutawayTaskRequest;
 import com.wms.putaway.directed.model.PutawayTask;
 import com.wms.putaway.directed.repository.PutawayTaskRepository;
+import com.wms.putaway.suggestedloc.service.SuggestedLocationEngineService;
+import com.wms.putaway.suggestedloc.service.SuggestedLocationEngineService.ResolvedPutawayTarget;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -28,6 +31,7 @@ public class DirectedPutawayService {
     private final PutawayTaskRepository putawayRepository;
     private final RulesEngineClient rulesEngineClient;
     private final OutboxPublisher outboxPublisher;
+    private final SuggestedLocationEngineService suggestedLocationEngineService;
 
     @Transactional
     public PutawayTask createDirectedTask(CreatePutawayTaskRequest req) {
@@ -70,7 +74,10 @@ public class DirectedPutawayService {
         task.setVelocityClass(req.getVelocityClass());
         task.setSourceLocationCode(req.getSourceLocationCode());
         task.setPriority(req.getPriority() != null ? req.getPriority().toUpperCase() : "NORMAL");
-        task.setCustomAttributes(req.getCustomAttributes());
+
+        Map<String, Object> attrs = req.getCustomAttributes() != null
+                ? new LinkedHashMap<>(req.getCustomAttributes())
+                : new LinkedHashMap<>();
 
         if (req.getPreferredBinCode() != null && !req.getPreferredBinCode().isBlank()) {
             task.setRecommendedBinCode(req.getPreferredBinCode());
@@ -78,14 +85,48 @@ public class DirectedPutawayService {
             task.setPutawayStrategy("MANUAL_BIN");
             task.setAppliedRuleName("MANUAL_OVERRIDE");
         } else {
+            // 1. Evaluate dynamic putaway rule for preferred zone & fallback bin
             PutawayRecommendation rec = rulesEngineClient.evaluatePutaway(
                     tenantId, warehouseId, req.getSkuCode(),
                     req.getStorageClass(), req.getVelocityClass(), req.getUom());
-            task.setRecommendedZoneCode(rec.getTargetZone());
-            task.setRecommendedBinCode(rec.getTargetBin());
-            task.setPutawayStrategy(rec.getStrategy());
-            task.setAppliedRuleName(rec.getMatchedRuleName());
+
+            // 2. Extract optional itemType / physical dimensions from customAttributes or storageClass
+            String explicitItemType = extractStringAttr(attrs, "itemType", req.getStorageClass());
+            Double explicitWeightKg = extractDoubleAttr(attrs, "unitWeightKg");
+            Double explicitVolumeCbm = extractDoubleAttr(attrs, "unitVolumeCbm");
+
+            // 3. Run SuggestedLocationEngine to select optimal bin by item type, size/capacity & ABC velocity
+            ResolvedPutawayTarget suggested = suggestedLocationEngineService.resolveForPutawayEvent(
+                    req.getSkuCode(),
+                    req.getQuantity() != null ? req.getQuantity() : 1.0,
+                    req.getUom(),
+                    req.getLotNumber(),
+                    explicitItemType,
+                    explicitWeightKg,
+                    explicitVolumeCbm,
+                    rec.getTargetZone(),
+                    rec.getTargetBin()
+            );
+
+            if (!suggested.usedFallback()) {
+                task.setRecommendedBinCode(suggested.targetLocationCode());
+                task.setRecommendedZoneCode(suggested.ergonomicTier());
+                task.setPutawayStrategy("SUGGESTED_LOC_ENGINE");
+                task.setAppliedRuleName(String.format("%s (Score=%.1f)", suggested.suggestionId(), suggested.matchScore()));
+            } else {
+                task.setRecommendedZoneCode(rec.getTargetZone());
+                task.setRecommendedBinCode(rec.getTargetBin());
+                task.setPutawayStrategy(rec.getStrategy());
+                task.setAppliedRuleName(rec.getMatchedRuleName());
+            }
+
+            attrs.put("suggestedLocationId", suggested.suggestionId());
+            attrs.put("suggestedErgonomicTier", suggested.ergonomicTier());
+            attrs.put("suggestedMatchScore", suggested.matchScore());
+            attrs.put("suggestedSelectionReason", suggested.selectionReason());
         }
+
+        task.setCustomAttributes(attrs);
 
         if (req.getAssignedOperatorId() != null && !req.getAssignedOperatorId().isBlank()) {
             task.setAssignedOperatorId(req.getAssignedOperatorId());
@@ -112,6 +153,7 @@ public class DirectedPutawayService {
                         Map.entry("quantity", saved.getQuantity()),
                         Map.entry("sourceLocationCode", saved.getSourceLocationCode()),
                         Map.entry("recommendedBinCode", saved.getRecommendedBinCode()),
+                        Map.entry("putawayStrategy", saved.getPutawayStrategy()),
                         Map.entry("status", saved.getStatus())
                 )
         );
@@ -244,6 +286,26 @@ public class DirectedPutawayService {
         String warehouseId = requireWarehouseId();
         return putawayRepository.findByTenantIdAndWarehouseIdAndAssignedOperatorIdAndStatusIn(
                 tenantId, warehouseId, operatorId, List.of("ASSIGNED", "IN_PROGRESS"));
+    }
+
+    private String extractStringAttr(Map<String, Object> attrs, String key, String fallback) {
+        Object val = attrs.get(key);
+        if (val != null && !String.valueOf(val).isBlank() && !"null".equalsIgnoreCase(String.valueOf(val))) {
+            return String.valueOf(val).trim();
+        }
+        return fallback;
+    }
+
+    private Double extractDoubleAttr(Map<String, Object> attrs, String key) {
+        Object val = attrs.get(key);
+        if (val == null || "null".equalsIgnoreCase(String.valueOf(val))) {
+            return null;
+        }
+        try {
+            return Double.parseDouble(String.valueOf(val));
+        } catch (NumberFormatException ex) {
+            return null;
+        }
     }
 
     private String requireWarehouseId() {
