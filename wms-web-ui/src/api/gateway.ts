@@ -635,3 +635,54 @@ export interface ToastMessage {
   type: 'success' | 'error' | 'info'
   text: string
 }
+
+// ── Warehouse AI Copilot APIs ───────────────────────────────────
+export const copilotApi = {
+  chat: (body: CopilotChatRequest) =>
+      request<CopilotChatResponse>(`/api/v1/copilot/chat`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+  executeAction: (body: CopilotExecuteActionRequest) =>
+      request<Record<string, unknown>>(`/api/v1/copilot/actions/execute`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+}
+
+export interface CopilotChatTurn {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+export interface CopilotChatRequest {
+  sessionId?: string
+  message: string
+  history?: CopilotChatTurn[]
+}
+
+export interface CopilotActionProposal {
+  proposalId: string
+  actionType: string
+  title: string
+  description: string
+  riskLevel: string
+  parameters: Record<string, unknown>
+}
+
+export interface CopilotChatResponse {
+  sessionId: string
+  reply: string
+  reasoningMode: string
+  toolsInvoked: string[]
+  proposedActions: CopilotActionProposal[]
+  structuredSnapshot?: Record<string, unknown>
+  respondedAt?: string
+}
+
+export interface CopilotExecuteActionRequest {
+  actionType: string
+  approvedByOperatorId?: string
+  parameters: Record<string, unknown>
+}

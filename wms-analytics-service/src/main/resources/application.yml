@@ -10,6 +10,12 @@ wms:
     order-url: ${ORDER_SERVICE_URI:http://localhost:8087}
     picking-url: ${PICKING_SERVICE_URI:http://localhost:8088}
     shipping-url: ${SHIPPING_SERVICE_URI:http://localhost:8089}
+  copilot:
+    llm:
+      enabled: ${WMS_COPILOT_LLM_ENABLED:true}
+      base-url: ${WMS_COPILOT_BASE_URL:https://generativelanguage.googleapis.com/v1beta/openai}
+      api-key: ${WMS_COPILOT_API_KEY:}
+      model: ${WMS_COPILOT_MODEL:gemini-2.5-flash}
 
 spring:
   application:

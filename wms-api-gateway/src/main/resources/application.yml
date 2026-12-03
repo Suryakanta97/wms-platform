@@ -71,6 +71,10 @@ spring:
               uri: ${ANALYTICS_SERVICE_URI:http://localhost:8090}
               predicates:
                 - Path=/api/v1/analytics/**
+            - id: wms-copilot-route
+              uri: ${ANALYTICS_SERVICE_URI:http://localhost:8090}
+              predicates:
+                - Path=/api/v1/copilot/**
 
 management:
   endpoints:
