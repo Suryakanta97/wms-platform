@@ -1,6 +1,8 @@
 # Multi-Tenant WMS Platform (Spring Boot Multi-Module Project)
 
 A multi-module **Java 21 + Spring Boot 3.5.x + Spring Cloud 2025.0.x** Maven workspace containing **Spring Cloud Gateway (`wms-api-gateway`)**, all **10 Warehouse Management System microservices**, a shared **`wms-common`** library, and **Debezium MongoDB Outbox Connector JSON configs**.
+<img width="1898" height="989" alt="WMS Platform-UI" src="https://github.com/user-attachments/assets/060d4c41-eac4-4a62-821e-4f128e066572" />
+
 
 Each microservice (and the API Gateway) builds its own independent, executable Spring Boot fat JAR and includes its own `Dockerfile`.
 
@@ -22,6 +24,8 @@ Each microservice (and the API Gateway) builds its own independent, executable S
 | `wms-analytics-service` | Executable JAR | `8090` | `wms_analytics_db` | CQRS & 3PL billing aggregation |
 
 ## Quick Start
+### 0. AI supervisor 
+<img width="436" height="886" alt="WMS AICopilot" src="https://github.com/user-attachments/assets/c322231b-a18d-4f64-8771-c89974c4d839" />
 
 ### 1. Start Local Infrastructure (MongoDB Replica Set, Redis, Kafka, Debezium Connect, OpenSearch)
 ```bash
@@ -58,4 +62,11 @@ curl -X POST http://localhost:8080/api/v1/orders \
   -H "X-Warehouse-Id: WH_BLR_01" \
   -d '{"orderNumber":"ORD-1001","waveId":"W-01","skuCode":"SKU-99","requestedQty":10,"priority":"HIGH","status":"CREATED"}'
 ```
+
+### 6. RDT functions
+
+<img width="1895" height="938" alt="RDT- SCAN-Portal" src="https://github.com/user-attachments/assets/8342aec5-3a4c-4a7b-b09b-289da0c2af81" />
+
+
 *For production JWT enforcement, set `WMS_SECURITY_ENABLED=true` and `OIDC_ISSUER_URI=<your-keycloak-or-okta-issuer>` on `wms-api-gateway`.*
+
