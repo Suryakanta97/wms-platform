@@ -8,7 +8,10 @@ import {
   putawayApi,
   shippingApi,
   waveApi,
+  type InboundReceiptRecord,
   type InventoryBalance,
+  type OrderValidationResponse,
+  type OutboundLoadRecord,
   type PickSlipDocument,
   type PrintSpoolJob,
   type StorerWaveAllocationPolicy,
@@ -19,7 +22,7 @@ import {
 
 import { WarehouseCopilotDrawer } from './WarehouseCopilotDrawer'
 
-type TowerSection = 'waves' | 'inbound' | 'putaway' | 'pickslips' | 'inventory'
+type TowerSection = 'waves' | 'inbound' | 'putaway' | 'pickslips' | 'dispatch' | 'inventory'
 
 export function SupervisorControlTower() {
   const [section, setSection] = useState<TowerSection>('waves')
@@ -39,23 +42,26 @@ export function SupervisorControlTower() {
   const [modalSlip, setModalSlip] = useState<PickSlipDocument | null>(null)
   const [modalBalance, setModalBalance] = useState<InventoryBalance | null>(null)
 
-  // --- Section 1: Storer/SKU Policy & Wave Build ---
+  // --- Section 1: Storer/SKU Policy, Order Validation & Wave Build/Release ---
   const [policyStorer, setPolicyStorer] = useState(ctx.tenantId)
   const [policySku, setPolicySku] = useState('*')
   const [skuOverrideEnabled, setSkuOverrideEnabled] = useState(true)
   const [allocMode, setAllocMode] = useState<'AUTOMATED' | 'MANUAL'>('AUTOMATED')
   const [allocStrategy, setAllocStrategy] = useState('FEFO')
   const [reqLot07, setReqLot07] = useState('GRADE_A')
+  const [loadBeforePick, setLoadBeforePick] = useState(false)
+  const [requireSort, setRequireSort] = useState(false)
 
   const [orderNumber, setOrderNumber] = useState('SO-2026-1001')
   const [orderSku, setOrderSku] = useState('FAB-SJ-180GSM-GRG')
   const [orderQty, setOrderQty] = useState(4)
+  const [validatedOrder, setValidatedOrder] = useState<OrderValidationResponse | null>(null)
 
   const [waveStorer, setWaveStorer] = useState(ctx.tenantId)
   const [waveSku, setWaveSku] = useState('FAB-SJ-180GSM-GRG')
   const [waveLocation, setWaveLocation] = useState('Z-BULK')
 
-  // --- Section 2: Inbound PO -> Accept -> ASN (15 Lottables) -> Validate -> GRN ---
+  // --- Section 2: Inbound PO -> ASN -> Editable Receipt -> Finalize to LOTLOCID ---
   const [poNumber, setPoNumber] = useState('PO-2026-0001')
   const [asnNumber, setAsnNumber] = useState('ASN-2026-9001')
   const [inbSku, setInbSku] = useState('FAB-SJ-180GSM-GRG')
@@ -68,7 +74,9 @@ export function SupervisorControlTower() {
   const [lot07, setLot07] = useState('GRADE_A')
   const [lot09, setLot09] = useState('CLEARED')
   const [lot14, setLot14] = useState(180)
-  const [inboundLog, setInboundLog] = useState<Record<string, unknown> | null>(null)
+  const [activeReceipt, setActiveReceipt] = useState<InboundReceiptRecord | null>(null)
+  const [editGoodQty, setEditGoodQty] = useState<number>(10)
+  const [editDamagedQty, setEditDamagedQty] = useState<number>(0)
 
   // --- Section 3: Suggested Location Engine ---
   const [sugSku, setSugSku] = useState('FAB-SJ-180GSM-GRG')
@@ -84,7 +92,22 @@ export function SupervisorControlTower() {
   const [slipPickerId, setSlipPickerId] = useState('OP_PICK_01')
   const [printerCode, setPrinterCode] = useState('PRINTER-PICK-01')
 
-  // --- Section 5: Inventory Search ---
+  // --- Section 5: Load, MBOL, Ship Reference Unit & Ship Confirmation ---
+  const [loadWaveNo, setLoadWaveNo] = useState('')
+  const [loadOrderNos, setLoadOrderNos] = useState('SO-2026-1001')
+  const [dockDoor, setDockDoor] = useState('DOOR-OUT-01')
+  const [carrierCode, setCarrierCode] = useState('MAERSK_LINE_LTL')
+  const [vehicleNo, setVehicleNo] = useState('KA-01-MH-8821')
+  const [driverName, setDriverName] = useState('Ramesh Gowda')
+  const [sealNo, setSealNo] = useState('SEAL-99401')
+  const [activeLoad, setActiveLoad] = useState<OutboundLoadRecord | null>(null)
+  const [shipLoc, setShipLoc] = useState('Z-BULK-A02-B1')
+  const [shipLpn, setShipLpn] = useState('LPN-ROLL-2026-01')
+  const [shipSku, setShipSku] = useState('FAB-SJ-180GSM-GRG')
+  const [shipLot, setShipLot] = useState('LOT-2026-A1')
+  const [shipQty, setShipQty] = useState(4)
+
+  // --- Section 6: Inventory Search ---
   const [invSearchSku, setInvSearchSku] = useState('')
 
   function addToast(type: ToastMessage['type'], text: string) {
@@ -126,7 +149,7 @@ export function SupervisorControlTower() {
     return () => window.removeEventListener('wms-context-changed', onCtxChange)
   }, [])
 
-  // --- Handlers ---
+  // --- Section 1 Handlers ---
   async function handleSavePolicy(e: React.FormEvent) {
     e.preventDefault()
     setLoading(true)
@@ -140,6 +163,8 @@ export function SupervisorControlTower() {
         mandatoryLottables: ['lottable01', 'lottable07'],
         requiredLottableValues: reqLot07.trim() ? { lottable07: reqLot07.trim() } : {},
         strictLottableOrderMatch: true,
+        generateLoadBeforePicking: loadBeforePick,
+        requireOrderSorting: requireSort,
         autoReleaseToPickingAfterAllocation: true,
         autoGeneratePickSlip: true,
       })
@@ -152,17 +177,50 @@ export function SupervisorControlTower() {
     }
   }
 
-  async function handleCreateQuickOrder(e: React.FormEvent) {
+  async function handleCreateAndValidateOrder(e: React.FormEvent) {
     e.preventDefault()
     setLoading(true)
     try {
-      await orderApi.createOrder({
-        orderNumber,
+      await orderApi
+          .createOrder({
+            orderNumber,
+            ownerCustomerCode: waveStorer,
+            customerCode: waveStorer,
+            lines: [{ lineNumber: 1, skuCode: orderSku, uom: 'ROLL', orderedQty: Number(orderQty) }],
+          })
+          .catch(() => null)
+
+      const valRes = await orderApi.validateOrder(orderNumber)
+      setValidatedOrder(valRes)
+      if (valRes.status === 'VALIDATED') {
+        addToast('success', `Order ${orderNumber} passed Order Validation (VALIDATED)`)
+      } else {
+        addToast('error', `Order ${orderNumber} rejected: ${(valRes.validationErrors ?? []).join(', ')}`)
+      }
+    } catch (err: any) {
+      addToast('error', err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function handleResubmitOrder() {
+    setLoading(true)
+    try {
+      const fixedQty = Number(orderQty) > 0 ? Number(orderQty) : 1
+      setOrderQty(fixedQty)
+      const valRes = await orderApi.resubmitOrder(orderNumber, {
         ownerCustomerCode: waveStorer,
-        customerCode: waveStorer,
-        lines: [{ lineNumber: 1, skuCode: orderSku, uom: 'ROLL', orderedQty: Number(orderQty) }],
+        creditHold: false,
+        adminHold: false,
+        lines: [{ lineNumber: 1, skuCode: orderSku, uom: 'ROLL', orderedQty: fixedQty }],
       })
-      addToast('success', `Sales Order ${orderNumber} created for Storer ${waveStorer}`)
+      setValidatedOrder(valRes)
+      if (valRes.status === 'VALIDATED') {
+        addToast('success', `Order ${orderNumber} corrected, resubmitted & VALIDATED`)
+      } else {
+        addToast('error', `Order ${orderNumber} still rejected: ${(valRes.validationErrors ?? []).join(', ')}`)
+      }
     } catch (err: any) {
       addToast('error', err.message)
     } finally {
@@ -190,11 +248,19 @@ export function SupervisorControlTower() {
     }
   }
 
-  async function handleManualAllocate(waveNumber: string) {
+  async function handleWaveAction(waveNumber: string, action: 'allocate' | 'unallocate' | 'release') {
     setLoading(true)
     try {
-      const allocated = await waveApi.allocateWave(waveNumber, 'WAVE_PLANNER_01')
-      addToast('success', `Wave ${allocated.waveNumber} manually allocated -> Picking & Cartonization triggered`)
+      if (action === 'allocate') {
+        const res = await waveApi.allocateWave(waveNumber, 'WAVE_PLANNER_01')
+        addToast('success', `Wave ${res.waveNumber} allocated (${res.totalAllocatedUnits} units)`)
+      } else if (action === 'unallocate') {
+        const res = await waveApi.unallocateWave(waveNumber, 'WAVE_PLANNER_01')
+        addToast('info', `Wave ${res.waveNumber} unallocated; reserved stock released`)
+      } else {
+        const res = await waveApi.releaseWave(waveNumber, 'WAVE_PLANNER_01')
+        addToast('success', `Wave ${res.waveNumber} released (WAVE_RELEASED) & Pickslip generated`)
+      }
       await refreshAll()
     } catch (err: any) {
       addToast('error', err.message)
@@ -203,7 +269,8 @@ export function SupervisorControlTower() {
     }
   }
 
-  async function handleFullInboundFlow() {
+  // --- Section 2 Handlers: PO -> ASN -> Editable Receipt -> Finalize to LOTLOCID ---
+  async function handleCreateReceiptDraft() {
     setLoading(true)
     try {
       await inboundApi
@@ -217,7 +284,7 @@ export function SupervisorControlTower() {
 
       await inboundApi.acceptPo(poNumber, { approvedBy: 'SUP_INB_01' })
 
-      const asn = await inboundApi.convertPoToAsn(poNumber, {
+      await inboundApi.convertPoToAsn(poNumber, {
         asnNumber,
         autoValidateAfterConversion: true,
         lineOverrides: [
@@ -239,24 +306,54 @@ export function SupervisorControlTower() {
         ],
       })
 
-      const grn = await inboundApi.receiveGrnFromAsn({
-        asnNumber,
-        receivingDockLocation: 'DOCK-IN-01',
-        receivedByOperatorId: 'OP_RCV_01',
-        lines: [
-          {
-            skuCode: inbSku,
-            goodQty: Number(inbQty),
-            lpn: inbLpn,
-            itemType: 'TEXTILE_ROLL',
-            unitWeightKg: 18.5,
-            unitVolumeCbm: 0.08,
-          },
-        ],
+      const rcp = await inboundApi.createReceiptFromAsn(asnNumber, {
+        dockLocationCode: 'DOCK-IN-01',
+        operatorId: 'OP_RCV_01',
       })
+      setActiveReceipt(rcp)
+      if (rcp.details?.[0]) {
+        setEditGoodQty(rcp.details[0].receivedGoodQty)
+        setEditDamagedQty(rcp.details[0].receivedDamagedQty)
+      }
+      addToast('success', `Receipt ${rcp.receiptNumber} created & acknowledged (editable before Finalize)`)
+    } catch (err: any) {
+      addToast('error', err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
 
-      setInboundLog({ validatedAsn: asn, postedGrn: grn })
-      addToast('success', `PO ${poNumber} -> ASN ${asnNumber} -> GRN posted with 15 Lottables synced`)
+  async function handleSaveReceiptLineEdit() {
+    if (!activeReceipt) return
+    setLoading(true)
+    try {
+      const updatedLine = await inboundApi.editReceiptLine(activeReceipt.receiptNumber, 1, {
+        receivedGoodQty: Number(editGoodQty),
+        receivedDamagedQty: Number(editDamagedQty),
+        lpn: inbLpn,
+      })
+      setActiveReceipt({
+        ...activeReceipt,
+        details: activeReceipt.details.map((d) => (d.lineNumber === 1 ? updatedLine : d)),
+      })
+      addToast('success', `Updated Receipt ${activeReceipt.receiptNumber} line 1 qty/LPN`)
+    } catch (err: any) {
+      addToast('error', err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function handleFinalizeReceiptToLotLocId() {
+    if (!activeReceipt) return
+    setLoading(true)
+    try {
+      const finalized = await inboundApi.finalizeReceipt(activeReceipt.receiptNumber, 'OP_RCV_SUP')
+      setActiveReceipt(finalized)
+      addToast(
+          'success',
+          `Receipt ${finalized.receiptNumber} FINALIZED to LOTLOCID (${(finalized.lotxlocxidsCreated ?? []).join(', ')})`
+      )
       await refreshAll()
     } catch (err: any) {
       addToast('error', err.message)
@@ -265,6 +362,7 @@ export function SupervisorControlTower() {
     }
   }
 
+  // --- Section 3 Handlers ---
   async function handleRecommendLocation(e: React.FormEvent) {
     e.preventDefault()
     setLoading(true)
@@ -286,6 +384,7 @@ export function SupervisorControlTower() {
     }
   }
 
+  // --- Section 4 Handlers ---
   async function handleRegisterPickPrinter() {
     setLoading(true)
     try {
@@ -329,8 +428,65 @@ export function SupervisorControlTower() {
     }
   }
 
+  // --- Section 5 Handlers: Load, MBOL, Ship Reference Unit & Ship Confirm ---
+  async function handleGenerateLoadMbol(e: React.FormEvent) {
+    e.preventDefault()
+    setLoading(true)
+    try {
+      const orders = loadOrderNos
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      const load = await shippingApi.generateLoadAndMbol({
+        waveNumber: loadWaveNo.trim() || undefined,
+        orderNumbers: orders,
+        dockDoorCode: dockDoor,
+        carrierCode,
+        vehicleNumber: vehicleNo,
+        driverName,
+        sealNumber: sealNo,
+      })
+      setActiveLoad(load)
+      addToast('success', `Generated Load ${load.loadNumber}, MBOL ${load.mbolNumber}, SRU ${load.shipReferenceUnit}`)
+    } catch (err: any) {
+      addToast('error', err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function handleShipConfirm() {
+    if (!activeLoad) return
+    setLoading(true)
+    try {
+      const confirmed = await shippingApi.confirmShipment(activeLoad.loadNumber, {
+        vehicleNumber: vehicleNo,
+        driverName,
+        sealNumber: sealNo,
+        shippedLines: [
+          {
+            locationCode: shipLoc,
+            lpn: shipLpn,
+            skuCode: shipSku,
+            lotNumber: shipLot,
+            quantity: Number(shipQty),
+          },
+        ],
+      })
+      setActiveLoad(confirmed)
+      addToast('success', `Load ${confirmed.loadNumber} SHIPPED_AND_CLOSED; reserved inventory deducted`)
+      await refreshAll()
+    } catch (err: any) {
+      addToast('error', err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
   const totalAvailableUnits = balances.reduce((sum, b) => sum + (b.availableQty || 0), 0)
-  const releasedWaveCount = waves.filter((w) => w.status === 'ALLOCATED_AND_RELEASED_TO_PICKING').length
+  const releasedWaveCount = waves.filter(
+      (w) => w.status === 'WAVE_RELEASED' || w.status === 'ALLOCATED_AND_RELEASED_TO_PICKING'
+  ).length
 
   return (
       <div>
@@ -367,7 +523,7 @@ export function SupervisorControlTower() {
           <div className="kpi-tile purple">
             <div className="kpi-label">Scoped Waves</div>
             <div className="kpi-value">{waves.length}</div>
-            <div className="kpi-sub">{releasedWaveCount} released to Pick/Pack</div>
+            <div className="kpi-sub">{releasedWaveCount} allocated / released</div>
           </div>
           <div className="kpi-tile blue">
             <div className="kpi-label">Storer / SKU Rules</div>
@@ -379,7 +535,7 @@ export function SupervisorControlTower() {
           <div className="kpi-tile green">
             <div className="kpi-label">Available Stock</div>
             <div className="kpi-value">{totalAvailableUnits.toFixed(1)}</div>
-            <div className="kpi-sub">Across {balances.length} LPN/Lot rows</div>
+            <div className="kpi-sub">Across {balances.length} LOTLOCID rows</div>
           </div>
           <div className="kpi-tile amber">
             <div className="kpi-label">Pick Slips & Spool</div>
@@ -392,11 +548,12 @@ export function SupervisorControlTower() {
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 20 }}>
           {(
               [
-                { id: 'waves', label: '1. Wave Build & Storer/SKU Allocation' },
-                { id: 'inbound', label: '2. Inbound PO → ASN (15 Lottables) → GRN' },
+                { id: 'waves', label: '1. Order Validation & Wave Release' },
+                { id: 'inbound', label: '2. PO → ASN → Receipt → Finalize (LOTLOCID)' },
                 { id: 'putaway', label: '3. Suggested Location Engine' },
                 { id: 'pickslips', label: '4. Pick Slips & Module 30 Spooler' },
-                { id: 'inventory', label: '5. Live 15-Lottable Inventory' },
+                { id: 'dispatch', label: '5. Load, MBOL, Ship Ref & Ship Confirm' },
+                { id: 'inventory', label: '6. Live LOTLOCID & 15-Lottable Stock' },
               ] as const
           ).map((tab) => (
               <button
@@ -410,7 +567,7 @@ export function SupervisorControlTower() {
         </div>
 
         {/* ═══════════════════════════════════════════════════════════════ */}
-        {/* TAB 1: WAVE BUILD & STORER/SKU ALLOCATION                       */}
+        {/* TAB 1: ORDER VALIDATION, WAVE BUILD, UNALLOCATE & WAVE RELEASE  */}
         {/* ═══════════════════════════════════════════════════════════════ */}
         {section === 'waves' && (
             <div className="grid-2">
@@ -478,14 +635,30 @@ export function SupervisorControlTower() {
                             placeholder="GRADE_A"
                         />
                       </div>
-                      <div className="form-group" style={{ display: 'flex', alignItems: 'center', paddingTop: 20 }}>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                      <div className="form-group" style={{ display: 'flex', flexDirection: 'column', gap: 6, justifyContent: 'center' }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
                           <input
                               type="checkbox"
                               checked={skuOverrideEnabled}
                               onChange={(e) => setSkuOverrideEnabled(e.target.checked)}
                           />
-                          Enable SKU-Level Rule Overrides
+                          SKU-Level Rule Overrides
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                          <input
+                              type="checkbox"
+                              checked={loadBeforePick}
+                              onChange={(e) => setLoadBeforePick(e.target.checked)}
+                          />
+                          Generate Load Plan Before Picking
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                          <input
+                              type="checkbox"
+                              checked={requireSort}
+                              onChange={(e) => setRequireSort(e.target.checked)}
+                          />
+                          Require Sorting / Consolidation (FN-805)
                         </label>
                       </div>
                     </div>
@@ -496,21 +669,21 @@ export function SupervisorControlTower() {
                   </form>
                 </div>
 
-                {/* Quick Sales Order + Scoped Wave Build */}
+                {/* Order Validation + Scoped Wave Build */}
                 <div className="card">
                   <div className="card-header">
-                    <span className="card-title">Scoped Wave Build (SKU + Storer + Loc + Warehouse)</span>
+                    <span className="card-title">Phase 1 & 2: Order Validation → Scoped Wave Build</span>
                   </div>
 
-                  <form onSubmit={handleCreateQuickOrder} style={{ marginBottom: 16, paddingBottom: 16, borderBottom: '1px solid var(--border)' }}>
-                    <div className="subsection-title">Step A: Create Customer Order</div>
+                  <form onSubmit={handleCreateAndValidateOrder} style={{ marginBottom: 16, paddingBottom: 16, borderBottom: '1px solid var(--border)' }}>
+                    <div className="subsection-title">Step 1 & 2: Create SO & Validate (Customer, SKU, Qty, Holds)</div>
                     <div className="form-row">
                       <div className="form-group">
                         <label className="form-label">Order #</label>
                         <input className="form-input" value={orderNumber} onChange={(e) => setOrderNumber(e.target.value)} />
                       </div>
                       <div className="form-group">
-                        <label className="form-label">SKU & Qty</label>
+                        <label className="form-label">SKU & Ordered Qty</label>
                         <div style={{ display: 'flex', gap: 6 }}>
                           <input className="form-input" value={orderSku} onChange={(e) => setOrderSku(e.target.value)} />
                           <input
@@ -523,13 +696,35 @@ export function SupervisorControlTower() {
                         </div>
                       </div>
                     </div>
-                    <button type="submit" className="btn btn-outline btn-sm">
-                      + Create Order
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <button type="submit" className="btn btn-outline btn-sm" disabled={loading}>
+                          ✓ Create & Validate Order
+                        </button>
+                        {validatedOrder?.status === 'VALIDATION_REJECTED' && (
+                            <button
+                                type="button"
+                                className="btn btn-success btn-sm"
+                                onClick={handleResubmitOrder}
+                                disabled={loading}
+                            >
+                              ↻ Fix & Resubmit Order
+                            </button>
+                        )}
+                      </div>
+                      {validatedOrder && <StatusBadge status={validatedOrder.status} />}
+                    </div>
+                    {validatedOrder?.status === 'VALIDATION_REJECTED' &&
+                        validatedOrder.validationErrors &&
+                        validatedOrder.validationErrors.length > 0 && (
+                            <div style={{ marginTop: 8, fontSize: 11, color: 'var(--danger)' }}>
+                              Rejection reason: {validatedOrder.validationErrors.join(' · ')}
+                            </div>
+                        )}
                   </form>
 
                   <form onSubmit={handleCreateAndBuildWave}>
-                    <div className="subsection-title">Step B: Build Wave & Execute Rules</div>
+                    <div className="subsection-title">Step 3–5: Build Scoped Wave (SKU + Storer + Loc + Warehouse)</div>
                     <div className="form-row">
                       <div className="form-group">
                         <label className="form-label">Storer</label>
@@ -551,16 +746,16 @@ export function SupervisorControlTower() {
                       </div>
                     </div>
                     <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>
-                      ▶ Create & Build Wave
+                      ▶ Build Wave & Evaluate Rules
                     </button>
                   </form>
                 </div>
               </div>
 
-              {/* Wave Build Results & Rule Execution Audit */}
+              {/* Wave Build Results, Unallocate & Wave Release */}
               <div className="card">
                 <div className="card-header">
-                  <span className="card-title">Wave Build Executions & Rule Audit</span>
+                  <span className="card-title">Wave Build Executions, Unallocate & Wave Release</span>
                   <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{waves.length} waves</span>
                 </div>
 
@@ -570,7 +765,9 @@ export function SupervisorControlTower() {
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                       {waves.map((wv) => {
                         const isBuilt = wv.status !== 'BUILD_FAILED'
-                        const isAllocated = wv.status === 'ALLOCATED_AND_RELEASED_TO_PICKING'
+                        const isAllocated =
+                            wv.status === 'ALLOCATED_AND_RELEASED_TO_PICKING' || wv.status === 'WAVE_RELEASED'
+                        const isReleased = wv.status === 'WAVE_RELEASED'
                         return (
                             <div
                                 key={wv.waveNumber}
@@ -581,22 +778,38 @@ export function SupervisorControlTower() {
                                   padding: 16,
                                 }}
                             >
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                                 <div>
                                   <strong style={{ color: 'var(--accent-light)', fontSize: 15 }}>{wv.waveNumber}</strong>
                                   <span style={{ marginLeft: 8, fontSize: 11, color: 'var(--text-muted)' }}>
                             {wv.appliedPolicyScope ?? 'STORER_DEFAULT'} · {wv.allocationMode}
                           </span>
                                 </div>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                                   <StatusBadge status={wv.status} />
                                   {wv.status === 'BUILT_AWAITING_ALLOCATION' && (
                                       <button
                                           className="btn btn-success btn-sm"
-                                          onClick={() => handleManualAllocate(wv.waveNumber)}
+                                          onClick={() => handleWaveAction(wv.waveNumber, 'allocate')}
                                       >
-                                        ✓ Allocate Now
+                                        ✓ Allocate
                                       </button>
+                                  )}
+                                  {isAllocated && (
+                                      <>
+                                        <button
+                                            className="btn btn-danger btn-sm"
+                                            onClick={() => handleWaveAction(wv.waveNumber, 'unallocate')}
+                                        >
+                                          Unallocate
+                                        </button>
+                                        <button
+                                            className="btn btn-primary btn-sm"
+                                            onClick={() => handleWaveAction(wv.waveNumber, 'release')}
+                                        >
+                                          Release Wave
+                                        </button>
+                                      </>
                                   )}
                                 </div>
                               </div>
@@ -613,19 +826,19 @@ export function SupervisorControlTower() {
                               <div className="wave-timeline">
                                 <div className="wave-step done">
                                   <div className="wave-dot">1</div>
-                                  <div className="wave-label">Created</div>
+                                  <div className="wave-label">Validated</div>
                                 </div>
                                 <div className={`wave-step ${isBuilt ? 'done' : 'active'}`}>
                                   <div className="wave-dot">2</div>
-                                  <div className="wave-label">Rules Built</div>
+                                  <div className="wave-label">Built</div>
                                 </div>
                                 <div className={`wave-step ${isAllocated ? 'done' : isBuilt ? 'active' : ''}`}>
                                   <div className="wave-dot">3</div>
                                   <div className="wave-label">Allocated</div>
                                 </div>
-                                <div className={`wave-step ${isAllocated ? 'active' : ''}`}>
+                                <div className={`wave-step ${isReleased ? 'done' : isAllocated ? 'active' : ''}`}>
                                   <div className="wave-dot">4</div>
-                                  <div className="wave-label">Pick & Carton</div>
+                                  <div className="wave-label">Wave Released</div>
                                 </div>
                               </div>
 
@@ -662,13 +875,13 @@ export function SupervisorControlTower() {
         )}
 
         {/* ═══════════════════════════════════════════════════════════════ */}
-        {/* TAB 2: INBOUND PO -> ASN (15 LOTTABLE) -> VALIDATE -> GRN       */}
+        {/* TAB 2: PO -> ASN -> RECEIPT DETAIL -> EDIT -> FINALIZE LOTLOCID */}
         {/* ═══════════════════════════════════════════════════════════════ */}
         {section === 'inbound' && (
             <div className="grid-2">
               <div className="card">
                 <div className="card-header">
-                  <span className="card-title">PO Acceptance → ASN Conversion (15 Lottables) → GRN</span>
+                  <span className="card-title">Step A: PO → ASN (15 Lottables) → Create Receipt & Detail</span>
                 </div>
 
                 <div className="form-row">
@@ -688,7 +901,7 @@ export function SupervisorControlTower() {
                     <input className="form-input" value={inbSku} onChange={(e) => setInbSku(e.target.value)} />
                   </div>
                   <div className="form-group">
-                    <label className="form-label">Qty & Receiving LPN</label>
+                    <label className="form-label">Expected Qty & LPN</label>
                     <div style={{ display: 'flex', gap: 6 }}>
                       <input
                           className="form-input"
@@ -740,33 +953,106 @@ export function SupervisorControlTower() {
                   <input className="form-input" value={lot09} onChange={(e) => setLot09(e.target.value)} />
                 </div>
 
-                <button className="btn btn-primary" style={{ width: '100%' }} onClick={handleFullInboundFlow} disabled={loading}>
-                  Execute PO Accept → ASN Validate → Post GRN (Sync 15 Lottables)
+                <button className="btn btn-primary" style={{ width: '100%' }} onClick={handleCreateReceiptDraft} disabled={loading}>
+                  1. Convert PO → ASN & Create Editable Receipt
                 </button>
               </div>
 
               <div className="card">
                 <div className="card-header">
-                  <span className="card-title">Validated ASN & GRN 15-Lottable Payload</span>
+                  <span className="card-title">Step B: Edit Receipt Detail → Finalize to LOTLOCID</span>
+                  {activeReceipt && <StatusBadge status={activeReceipt.status} />}
                 </div>
-                {inboundLog ? (
-                    <pre
-                        style={{
-                          background: 'var(--bg-primary)',
-                          border: '1px solid var(--border)',
-                          borderRadius: 'var(--radius-md)',
-                          padding: 14,
-                          fontSize: 11,
-                          color: '#86efac',
-                          maxHeight: 420,
-                          overflow: 'auto',
-                        }}
-                    >
-                {JSON.stringify(inboundLog, null, 2)}
-              </pre>
-                ) : (
+
+                {!activeReceipt ? (
                     <div className="empty-state">
-                      Run the inbound workflow to inspect the validated 15-lottable ASN and GRN receipt confirmation.
+                      Create a Receipt from ASN on the left to acknowledge items, edit received quantities, and finalize into the LOTLOCID inventory table.
+                    </div>
+                ) : (
+                    <div>
+                      <div style={{ fontSize: 13, marginBottom: 12 }}>
+                        Receipt: <strong style={{ color: 'var(--accent-light)' }}>{activeReceipt.receiptNumber}</strong> · ASN:{' '}
+                        <strong>{activeReceipt.asnNumber}</strong> · Storer: <strong>{activeReceipt.ownerCustomerCode}</strong>
+                      </div>
+
+                      <table className="data-table" style={{ marginBottom: 14 }}>
+                        <thead>
+                        <tr>
+                          <th>Line</th>
+                          <th>SKU</th>
+                          <th>LPN</th>
+                          <th>Good Qty</th>
+                          <th>Damaged</th>
+                          <th>Status</th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        {(activeReceipt.details ?? []).map((line) => (
+                            <tr key={line.lineNumber}>
+                              <td>{line.lineNumber}</td>
+                              <td><strong>{line.skuCode}</strong></td>
+                              <td>{line.lpn}</td>
+                              <td style={{ color: 'var(--success)', fontWeight: 700 }}>{line.receivedGoodQty}</td>
+                              <td style={{ color: 'var(--danger)' }}>{line.receivedDamagedQty}</td>
+                              <td><StatusBadge status={line.lineStatus} /></td>
+                            </tr>
+                        ))}
+                        </tbody>
+                      </table>
+
+                      {activeReceipt.status !== 'COMPLETED' && (
+                          <div
+                              style={{
+                                background: 'var(--bg-primary)',
+                                padding: 14,
+                                borderRadius: 'var(--radius-md)',
+                                border: '1px solid var(--border)',
+                                marginBottom: 14,
+                              }}
+                          >
+                            <div className="subsection-title">Edit Line 1 Quantity / LPN Before Finalize</div>
+                            <div className="form-row">
+                              <div className="form-group">
+                                <label className="form-label">Received Good Qty</label>
+                                <input
+                                    className="form-input"
+                                    type="number"
+                                    value={editGoodQty}
+                                    onChange={(e) => setEditGoodQty(Number(e.target.value))}
+                                />
+                              </div>
+                              <div className="form-group">
+                                <label className="form-label">Received Damaged Qty</label>
+                                <input
+                                    className="form-input"
+                                    type="number"
+                                    value={editDamagedQty}
+                                    onChange={(e) => setEditDamagedQty(Number(e.target.value))}
+                                />
+                              </div>
+                            </div>
+                            <button className="btn btn-outline btn-sm" onClick={handleSaveReceiptLineEdit} disabled={loading}>
+                              Save Line Quantity Edit
+                            </button>
+                          </div>
+                      )}
+
+                      <button
+                          className="btn btn-success"
+                          style={{ width: '100%' }}
+                          onClick={handleFinalizeReceiptToLotLocId}
+                          disabled={loading || activeReceipt.status === 'COMPLETED'}
+                      >
+                        {activeReceipt.status === 'COMPLETED'
+                            ? '✓ Finalized to LOTLOCID Inventory (COMPLETED)'
+                            : '2. Finalize Receipt (Storer-Based) → Post to LOTLOCID Inventory'}
+                      </button>
+
+                      {activeReceipt.lotxlocxidsCreated && activeReceipt.lotxlocxidsCreated.length > 0 && (
+                          <div style={{ marginTop: 12, fontSize: 12, color: 'var(--success)' }}>
+                            Created LOTLOCID keys: <code>{activeReceipt.lotxlocxidsCreated.join(', ')}</code>
+                          </div>
+                      )}
                     </div>
                 )}
               </div>
@@ -1015,12 +1301,147 @@ export function SupervisorControlTower() {
         )}
 
         {/* ═══════════════════════════════════════════════════════════════ */}
-        {/* TAB 5: LIVE 15-LOTTABLE INVENTORY                               */}
+        {/* TAB 5: LOAD PLAN, MBOL, SHIP REF UNIT & SHIP CONFIRMATION       */}
+        {/* ═══════════════════════════════════════════════════════════════ */}
+        {section === 'dispatch' && (
+            <div className="grid-2">
+              <div className="card">
+                <div className="card-header">
+                  <span className="card-title">Phase 4: Generate Load Plan, MBOL & Ship Reference Unit</span>
+                </div>
+                <form onSubmit={handleGenerateLoadMbol}>
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label className="form-label">Order Numbers (comma-separated)</label>
+                      <input className="form-input" value={loadOrderNos} onChange={(e) => setLoadOrderNos(e.target.value)} required />
+                    </div>
+                    <div className="form-group">
+                      <label className="form-label">Wave # (Optional)</label>
+                      <input className="form-input" value={loadWaveNo} onChange={(e) => setLoadWaveNo(e.target.value)} />
+                    </div>
+                  </div>
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label className="form-label">Outbound Dock Door</label>
+                      <input className="form-input" value={dockDoor} onChange={(e) => setDockDoor(e.target.value)} />
+                    </div>
+                    <div className="form-group">
+                      <label className="form-label">Carrier Code</label>
+                      <input className="form-input" value={carrierCode} onChange={(e) => setCarrierCode(e.target.value)} />
+                    </div>
+                  </div>
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label className="form-label">Vehicle / Trailer #</label>
+                      <input className="form-input" value={vehicleNo} onChange={(e) => setVehicleNo(e.target.value)} />
+                    </div>
+                    <div className="form-group">
+                      <label className="form-label">Driver & Seal #</label>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <input className="form-input" value={driverName} onChange={(e) => setDriverName(e.target.value)} />
+                        <input className="form-input" style={{ width: 110 }} value={sealNo} onChange={(e) => setSealNo(e.target.value)} />
+                      </div>
+                    </div>
+                  </div>
+                  <button type="submit" className="btn btn-primary" style={{ width: '100%' }} disabled={loading}>
+                    1. Generate Load, MBOL & Ship Reference Unit
+                  </button>
+                </form>
+              </div>
+
+              <div className="card">
+                <div className="card-header">
+                  <span className="card-title">Phase 5: Ship Confirmation & Reserved Inventory Deduction</span>
+                  {activeLoad && <StatusBadge status={activeLoad.status} />}
+                </div>
+
+                {!activeLoad ? (
+                    <div className="empty-state">
+                      Generate a Load Plan + MBOL + Ship Reference Unit on the left to execute physical loading and Ship Confirmation.
+                    </div>
+                ) : (
+                    <div>
+                      <div className="result-row">
+                        <span className="result-label">Load Number</span>
+                        <span className="result-value" style={{ color: 'var(--accent-light)' }}>{activeLoad.loadNumber}</span>
+                      </div>
+                      <div className="result-row">
+                        <span className="result-label">Master Bill of Lading (MBOL)</span>
+                        <span className="result-value">{activeLoad.mbolNumber}</span>
+                      </div>
+                      <div className="result-row">
+                        <span className="result-label">Ship Reference Unit (SRU)</span>
+                        <span className="result-value">{activeLoad.shipReferenceUnit}</span>
+                      </div>
+                      <div className="result-row">
+                        <span className="result-label">Door / Vehicle / Seal</span>
+                        <span className="result-value">
+                    {activeLoad.dockDoorCode} · {activeLoad.vehicleNumber || vehicleNo} · {activeLoad.sealNumber || sealNo}
+                  </span>
+                      </div>
+                      {activeLoad.closedOrderNumbers && activeLoad.closedOrderNumbers.length > 0 && (
+                          <div className="result-row">
+                            <span className="result-label">Orders Closed</span>
+                            <span className="result-value" style={{ color: 'var(--success)' }}>
+                      {activeLoad.closedOrderNumbers.join(', ')}
+                    </span>
+                          </div>
+                      )}
+
+                      {activeLoad.status !== 'SHIPPED_AND_CLOSED' && (
+                          <div
+                              style={{
+                                marginTop: 14,
+                                padding: 12,
+                                background: 'var(--bg-primary)',
+                                borderRadius: 'var(--radius-md)',
+                                border: '1px solid var(--border)',
+                              }}
+                          >
+                            <div className="subsection-title">Reserved LOTLOCID Stock to Deduct at Ship Confirm</div>
+                            <div className="form-row">
+                              <div className="form-group">
+                                <label className="form-label">Location & LPN</label>
+                                <div style={{ display: 'flex', gap: 6 }}>
+                                  <input className="form-input" value={shipLoc} onChange={(e) => setShipLoc(e.target.value)} />
+                                  <input className="form-input" value={shipLpn} onChange={(e) => setShipLpn(e.target.value)} />
+                                </div>
+                              </div>
+                              <div className="form-group">
+                                <label className="form-label">SKU, Lot & Qty</label>
+                                <div style={{ display: 'flex', gap: 6 }}>
+                                  <input className="form-input" value={shipSku} onChange={(e) => setShipSku(e.target.value)} />
+                                  <input className="form-input" style={{ width: 95 }} value={shipLot} onChange={(e) => setShipLot(e.target.value)} />
+                                  <input className="form-input" type="number" style={{ width: 65 }} value={shipQty} onChange={(e) => setShipQty(Number(e.target.value))} />
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                      )}
+
+                      <button
+                          className="btn btn-success"
+                          style={{ width: '100%', marginTop: 14 }}
+                          onClick={handleShipConfirm}
+                          disabled={loading || activeLoad.status === 'SHIPPED_AND_CLOSED'}
+                      >
+                        {activeLoad.status === 'SHIPPED_AND_CLOSED'
+                            ? '✓ Shipped, Inventory Deducted & Order Closed'
+                            : '2. Confirm Shipment → Deduct Reserved Inventory → Close Order'}
+                      </button>
+                    </div>
+                )}
+              </div>
+            </div>
+        )}
+
+        {/* ═══════════════════════════════════════════════════════════════ */}
+        {/* TAB 6: LIVE LOTLOCID & 15-LOTTABLE INVENTORY                    */}
         {/* ═══════════════════════════════════════════════════════════════ */}
         {section === 'inventory' && (
             <div className="card">
               <div className="card-header">
-                <span className="card-title">Live Inventory Balances & 15-Lottable Metadata</span>
+                <span className="card-title">Live LOTLOCID Inventory & 15-Lottable Metadata</span>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <input
                       className="form-input"
@@ -1042,11 +1463,9 @@ export function SupervisorControlTower() {
                     <table className="data-table">
                       <thead>
                       <tr>
-                        <th>Location</th>
-                        <th>LPN</th>
+                        <th>LOTLOCID (Lot | Loc | ID)</th>
                         <th>SKU</th>
                         <th>Storer</th>
-                        <th>Lot</th>
                         <th>Avail / Res / OnHand</th>
                         <th>Status</th>
                         <th>15 Lottables</th>
@@ -1055,11 +1474,13 @@ export function SupervisorControlTower() {
                       <tbody>
                       {balances.map((b, idx) => (
                           <tr key={b.id || `${b.locationCode}-${b.lpn}-${idx}`}>
-                            <td><strong>{b.locationCode}</strong></td>
-                            <td>{b.lpn}</td>
+                            <td>
+                              <strong style={{ color: 'var(--accent-light)' }}>
+                                {b.lotxlocxid || `${b.lotNumber}|${b.locationCode}|${b.lpn}`}
+                              </strong>
+                            </td>
                             <td>{b.skuCode}</td>
                             <td>{b.ownerCustomerCode || ctx.tenantId}</td>
-                            <td>{b.lotNumber}</td>
                             <td>
                               <strong style={{ color: 'var(--success)' }}>{b.availableQty}</strong> /{' '}
                               <span style={{ color: 'var(--info)' }}>{b.reservedQty}</span> / {b.onHandQty}
@@ -1163,18 +1584,24 @@ function StatusBadge({ status }: { status: string }) {
     SPOOLED: 'green',
     COMPLETED: 'green',
     ALLOCATED_AND_RELEASED_TO_PICKING: 'green',
+    WAVE_RELEASED: 'green',
+    SHIPPED_AND_CLOSED: 'green',
     ACCEPTED: 'green',
     VALIDATED: 'green',
     POSTED: 'green',
+    POSTED_TO_LOTLOCID: 'green',
+    OPEN_FOR_RECEIVING: 'amber',
     BUILT_AWAITING_ALLOCATION: 'amber',
     QUEUED_ASYNC_RETRY: 'amber',
     QC_HOLD: 'amber',
     PENDING: 'amber',
     GENERATED: 'blue',
+    LOAD_AND_MBOL_GENERATED: 'blue',
     ALLOCATED: 'blue',
     IN_PROGRESS: 'blue',
     HANDED_TO_PICKER: 'purple',
     BUILD_FAILED: 'red',
+    VALIDATION_REJECTED: 'red',
     BLOCKED: 'red',
     FAILED: 'red',
   }

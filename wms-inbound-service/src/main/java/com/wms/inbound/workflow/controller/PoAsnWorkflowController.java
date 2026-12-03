@@ -4,6 +4,7 @@ import com.wms.common.api.ApiResponse;
 import com.wms.inbound.workflow.dto.ConvertPoToAsnRequest;
 import com.wms.inbound.workflow.dto.ValidateAsnRequest;
 import com.wms.inbound.workflow.service.GrnLottablePropagationService;
+import com.wms.inbound.workflow.service.InboundReceiptLifecycleService;
 import com.wms.inbound.workflow.service.PoToAsnWorkflowService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
@@ -63,5 +64,42 @@ public class PoAsnWorkflowController {
         return ResponseEntity.ok(ApiResponse.ok(
                 (Object) grnPropagationService.receiveGrnFromAsn(request),
                 "GRN posted and 15-Lottable attributes propagated to inventory"));
+    }
+
+    private final InboundReceiptLifecycleService receiptLifecycleService;
+
+    @PostMapping("/receipts/from-asn/{asnNumber}")
+    public ResponseEntity<ApiResponse<Object>> createReceiptFromAsn(
+            @PathVariable String asnNumber,
+            @RequestBody(required = false) Map<String, String> body) {
+        String dock = body != null ? body.get("dockLocationCode") : "DOCK-IN-01";
+        String op = body != null ? body.get("operatorId") : "OP_RCV_01";
+        return ResponseEntity.ok(ApiResponse.ok(
+                (Object) receiptLifecycleService.createReceiptFromAsn(asnNumber, dock, op),
+                "Receipt & Receipt Detail created and acknowledged"));
+    }
+
+    @PatchMapping("/receipts/{receiptNumber}/lines/{lineNumber}")
+    public ResponseEntity<ApiResponse<Object>> editReceiptLine(
+            @PathVariable String receiptNumber,
+            @PathVariable int lineNumber,
+            @RequestBody Map<String, Object> body) {
+        Double goodQty = body.get("receivedGoodQty") != null ? Double.parseDouble(String.valueOf(body.get("receivedGoodQty"))) : null;
+        Double dmgQty = body.get("receivedDamagedQty") != null ? Double.parseDouble(String.valueOf(body.get("receivedDamagedQty"))) : null;
+        String lpn = body.get("lpn") != null ? String.valueOf(body.get("lpn")) : null;
+        String disp = body.get("dispositionStatus") != null ? String.valueOf(body.get("dispositionStatus")) : null;
+        return ResponseEntity.ok(ApiResponse.ok(
+                (Object) receiptLifecycleService.editReceiptDetailLine(receiptNumber, lineNumber, goodQty, dmgQty, lpn, disp),
+                "Receipt detail line updated"));
+    }
+
+    @PostMapping("/receipts/{receiptNumber}/finalize")
+    public ResponseEntity<ApiResponse<Object>> finalizeReceipt(
+            @PathVariable String receiptNumber,
+            @RequestBody(required = false) Map<String, String> body) {
+        String finalizedBy = body != null ? body.get("finalizedBy") : "OP_RCV_SUP";
+        return ResponseEntity.ok(ApiResponse.ok(
+                (Object) receiptLifecycleService.finalizeReceiptToInventory(receiptNumber, finalizedBy),
+                "Receipt finalized to LOTLOCID inventory table and marked COMPLETED"));
     }
 }

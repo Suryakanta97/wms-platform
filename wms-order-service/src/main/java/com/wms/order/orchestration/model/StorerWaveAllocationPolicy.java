@@ -56,4 +56,9 @@ public class StorerWaveAllocationPolicy extends TenantAwareDocument {
     private boolean autoGeneratePickSlip = true;
 
     private boolean active = true;
+    // Step 7 (Config-Dependent): If true, generates Load Plan + Ship Ref before Wave Release; if false, generates at Dispatch Prep
+    private boolean generateLoadBeforePicking = false;
+
+    // Step 12 (Optional): If true, routes picked items through Sorting / Consolidation station before Packing
+    private boolean requireOrderSorting = false;
 }

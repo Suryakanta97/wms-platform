@@ -13,6 +13,7 @@ import com.wms.order.orchestration.repository.WaveBuildExecutionRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.bson.Document;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
@@ -49,6 +50,7 @@ public class WaveBuildOrchestrationService {
     private final RestClient catalogClient;
     private final RestClient inventoryClient;
     private final RestClient pickingClient;
+    private final RestClient shippingClient;
     private final OutboxPublisher outboxPublisher;
 
     public WaveBuildOrchestrationService(
@@ -58,7 +60,8 @@ public class WaveBuildOrchestrationService {
             @Qualifier("waveCatalogClient") RestClient catalogClient,
             @Qualifier("waveInventoryClient") RestClient inventoryClient,
             @Qualifier("wavePickingClient") RestClient pickingClient,
-            OutboxPublisher outboxPublisher) {
+            OutboxPublisher outboxPublisher,
+            @Value("${wms.services.shipping-url:http://localhost:8089}") String shippingUrl) {
         this.policyRepository = policyRepository;
         this.waveExecRepository = waveExecRepository;
         this.mongoTemplate = mongoTemplate;
@@ -66,6 +69,7 @@ public class WaveBuildOrchestrationService {
         this.inventoryClient = inventoryClient;
         this.pickingClient = pickingClient;
         this.outboxPublisher = outboxPublisher;
+        this.shippingClient = RestClient.builder().baseUrl(shippingUrl).build();
     }
 
     // --- 1. Storer & SKU Rule Policy Configuration ---
@@ -103,6 +107,8 @@ public class WaveBuildOrchestrationService {
         policy.setMandatoryLottables(req.getMandatoryLottables() != null ? req.getMandatoryLottables() : List.of("lottable01"));
         policy.setRequiredLottableValues(req.getRequiredLottableValues());
         policy.setStrictLottableOrderMatch(req.isStrictLottableOrderMatch());
+        policy.setGenerateLoadBeforePicking(req.isGenerateLoadBeforePicking());
+        policy.setRequireOrderSorting(req.isRequireOrderSorting());
         policy.setAllocationStrategy(req.getAllocationStrategy() != null ? req.getAllocationStrategy().trim().toUpperCase() : "FEFO");
         policy.setAllocationMode(req.getAllocationMode() != null ? req.getAllocationMode().trim().toUpperCase() : "AUTOMATED");
         policy.setAutoReleaseToPickingAfterAllocation(req.isAutoReleaseToPickingAfterAllocation());
@@ -299,9 +305,10 @@ public class WaveBuildOrchestrationService {
         return builtWave;
     }
 
-    // --- 4. Order Allocation -> Picking -> Packing Cartonization Handoff ---
+    // --- 4. Order Allocation -> Config Pre-Pick Load -> Picking & Cartonization Handoff ---
 
     @Transactional
+    @SuppressWarnings("unchecked")
     public WaveBuildExecutionRecord allocateWave(String waveNumber, String operatorId) {
         String tenantId = TenantContext.getTenantId();
         String warehouseId = requireWarehouseId();
@@ -310,7 +317,8 @@ public class WaveBuildOrchestrationService {
         if ("BUILD_FAILED".equals(wave.getStatus())) {
             throw new IllegalStateException("Cannot allocate wave " + waveNumber + " because Wave Build rules failed");
         }
-        if ("ALLOCATED_AND_RELEASED_TO_PICKING".equals(wave.getStatus())) {
+        if ("ALLOCATED_AND_RELEASED_TO_PICKING".equals(wave.getStatus())
+                || "WAVE_RELEASED".equals(wave.getStatus())) {
             return wave;
         }
 
@@ -368,7 +376,8 @@ public class WaveBuildOrchestrationService {
                     // Reserve stock in wms-inventory-service & create Pick Task in wms-picking-service
                     reserveStockInInventory(tenantId, warehouseId, orderNo, sku, uom, locCode, lpn, lot, take);
                     String pickTaskNo = createPickTaskInPickingService(
-                            tenantId, warehouseId, wave.getWaveNumber(), orderNo, sku, uom, locCode, lpn, lot, take);
+                            tenantId, warehouseId, wave.getWaveNumber(), orderNo,
+                            sku, uom, locCode, lpn, lot, take, policy.isRequireOrderSorting());
 
                     Map<String, Object> lottables = new LinkedHashMap<>();
                     if (bal.get("lottables") instanceof Map<?, ?> lm) {
@@ -403,6 +412,36 @@ public class WaveBuildOrchestrationService {
         wave.setAllocatedAt(Instant.now());
         wave.setAllocatedByOperatorId(operatorId != null && !operatorId.isBlank() ? operatorId : "WAVE_PLANNER");
         wave.setStatus("ALLOCATED_AND_RELEASED_TO_PICKING");
+
+        // Phase 2 - Step 7 (Config-Dependent): Generate Load Plan + MBOL + Ship Ref before Picking when enabled
+        if (policy.isGenerateLoadBeforePicking() && !allocations.isEmpty()) {
+            try {
+                Map<String, Object> loadReq = new LinkedHashMap<>();
+                loadReq.put("waveNumber", wave.getWaveNumber());
+                loadReq.put("orderNumbers", wave.getIncludedOrderNumbers());
+                loadReq.put("stagingLaneCode", "STAGE-OUT-01");
+                loadReq.put("dockDoorCode", "DOOR-OUT-01");
+
+                Map<String, Object> loadResp = shippingClient.post()
+                        .uri("/api/v1/shipping/dispatch-lifecycle/loads")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .header("X-Tenant-Id", tenantId)
+                        .header("X-Warehouse-Id", warehouseId)
+                        .body(loadReq)
+                        .retrieve()
+                        .body(Map.class);
+
+                if (loadResp != null && loadResp.get("data") instanceof Map<?, ?> loadData) {
+                    log.info("Pre-pick Load Plan generated for wave {}: Load={}, MBOL={}, SRU={}",
+                            wave.getWaveNumber(),
+                            loadData.get("loadNumber"),
+                            loadData.get("mbolNumber"),
+                            loadData.get("shipReferenceUnit"));
+                }
+            } catch (Exception ex) {
+                log.warn("Pre-pick Load Plan generation fallback for wave {}: {}", wave.getWaveNumber(), ex.getMessage());
+            }
+        }
 
         // Auto-generate & spool Pick Slip to Module 30 printers when enabled on Storer/SKU policy
         if (policy.isAutoGeneratePickSlip() && !allocations.isEmpty()) {
@@ -442,6 +481,8 @@ public class WaveBuildOrchestrationService {
                         Map.entry("ownerCustomerCode", saved.getOwnerCustomerCode()),
                         Map.entry("totalAllocatedUnits", saved.getTotalAllocatedUnits()),
                         Map.entry("pickTasksCreated", allocations.size()),
+                        Map.entry("generateLoadBeforePicking", policy.isGenerateLoadBeforePicking()),
+                        Map.entry("requireOrderSorting", policy.isRequireOrderSorting()),
                         Map.entry("nextStage", "PICKING_AND_CARTONIZATION")
                 )
         );
@@ -694,7 +735,8 @@ public class WaveBuildOrchestrationService {
     @SuppressWarnings("unchecked")
     private String createPickTaskInPickingService(
             String tenantId, String warehouseId, String waveNo, String orderNo,
-            String sku, String uom, String locCode, String lpn, String lot, double qty) {
+            String sku, String uom, String locCode, String lpn, String lot, double qty,
+            boolean requiresSorting) {
         try {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("waveNumber", waveNo);
@@ -706,6 +748,7 @@ public class WaveBuildOrchestrationService {
             body.put("lotNumber", lot.isBlank() ? "NONE" : lot);
             body.put("targetQty", qty);
             body.put("priority", "HIGH");
+            body.put("requiresSorting", requiresSorting);
 
             Map<String, Object> resp = pickingClient.post()
                     .uri("/api/v1/picking/tasks")

@@ -63,7 +63,15 @@ public class InventoryBalance extends TenantAwareDocument {
     private Map<String, Object> customAttributes;
     // 15-Attribute Lottable Metadata (lottable01 .. lottable15) propagated from ASN / GRN
     private Map<String, Object> lottables = new java.util.LinkedHashMap<>();
+    private String lotxlocxid; // Composite SCE key: <lotNumber>|<locationCode>|<lpn>
 
+    public String computeLotxLocxId() {
+        String lot = (lotNumber != null && !lotNumber.isBlank()) ? lotNumber.trim() : "NONE";
+        String loc = (locationCode != null && !locationCode.isBlank()) ? locationCode.trim() : "UNASSIGNED";
+        String id = (lpn != null && !lpn.isBlank()) ? lpn.trim() : "NO_ID";
+        this.lotxlocxid = lot + "|" + loc + "|" + id;
+        return this.lotxlocxid;
+    }
     public void recalculateOnHand() {
         double avail = availableQty != null ? availableQty : 0.0;
         double res = reservedQty != null ? reservedQty : 0.0;

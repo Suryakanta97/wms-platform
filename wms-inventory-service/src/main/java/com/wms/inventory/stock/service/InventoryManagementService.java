@@ -183,6 +183,7 @@ public class InventoryManagementService {
 
             balance.setLastMovementAt(Instant.now());
             balance.recalculateOnHand();
+            balance.computeLotxLocxId();
             InventoryBalance saved = balanceRepository.save(balance);
 
             emitInventoryEvent(tenantId, warehouseId, "INVENTORY_RECEIVED", saved, null, locationCode, goodQty + damagedQty);
@@ -244,6 +245,7 @@ public class InventoryManagementService {
 
             source.setLastMovementAt(Instant.now());
             source.recalculateOnHand();
+            source.computeLotxLocxId();
             InventoryBalance savedSource = balanceRepository.save(source);
 
             if (rejectedQty > 0.0) {
@@ -265,6 +267,7 @@ public class InventoryManagementService {
                 quarantineBal.setOwnerCustomerCode(source.getOwnerCustomerCode());
                 quarantineBal.setLastMovementAt(Instant.now());
                 quarantineBal.recalculateOnHand();
+                quarantineBal.computeLotxLocxId();
                 balanceRepository.save(quarantineBal);
 
                 recordLedger(
@@ -313,6 +316,7 @@ public class InventoryManagementService {
             source.setAvailableQty(Math.max(0.0, source.getAvailableQty() - req.getQuantity()));
             source.setLastMovementAt(Instant.now());
             source.recalculateOnHand();
+            source.computeLotxLocxId();
             balanceRepository.save(source);
 
             String destLpn = (req.getTargetLpn() != null && !req.getTargetLpn().isBlank())
@@ -335,6 +339,7 @@ public class InventoryManagementService {
             dest.setOwnerCustomerCode(source.getOwnerCustomerCode());
             dest.setLastMovementAt(Instant.now());
             dest.recalculateOnHand();
+            dest.computeLotxLocxId();
             InventoryBalance savedDest = balanceRepository.save(dest);
 
             String txnType = req.getMovementType() != null ? req.getMovementType().toUpperCase() : "TRANSFER";
@@ -383,6 +388,7 @@ public class InventoryManagementService {
             balance.setReservedQty(balance.getReservedQty() + req.getQuantity());
             balance.setLastMovementAt(Instant.now());
             balance.recalculateOnHand();
+            balance.computeLotxLocxId();
             InventoryBalance saved = balanceRepository.save(balance);
 
             recordLedger(
@@ -575,6 +581,7 @@ public class InventoryManagementService {
 
             balance.setLastMovementAt(Instant.now());
             balance.recalculateOnHand();
+            balance.computeLotxLocxId();
             InventoryBalance saved = balanceRepository.save(balance);
 
             recordLedger(
